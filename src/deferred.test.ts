@@ -78,6 +78,13 @@ describe('deferred agent reviews', () => {
     expect(await test.resume(review.decisionId)).toMatchObject({ status: 'resumed' })
   })
 
+  it('saves no review for a stopped agent, so nothing waits on a decision that was never opened', async () => {
+    const test = setup()
+    vi.stubGlobal('fetch', vi.fn(async () => Response.json({ decisionId: 'never-stored', status: 'stopped', answered: false, type: 'confirm' })))
+    await expect(test.open()).rejects.toThrow(/stopped in Pushary/)
+    expect(test.records.size).toBe(0)
+  })
+
   it('creates a retry-safe binding and leaves a pending approval suspended', async () => {
     const test = setup()
     const review = await test.open()

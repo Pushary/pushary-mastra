@@ -1,6 +1,7 @@
 import { createTool } from '@mastra/core/tools'
 import { createPusharyServer, type CreateDecision } from '@pushary/server'
 import { z } from 'zod'
+import { AGENT_STOPPED, isStopped } from './stopped'
 import { createDurableDecision, deterministicKey, type PusharyMastraConfig } from './core'
 import { deriveParameters, renderApprovalQuestion } from '@pushary/server/adapters'
 import type { ApprovableAgent, SuspendedAgentRun, SuspendedToolCall } from './approval'
@@ -186,6 +187,7 @@ export const openPusharyAgentReview = async (
     expiresInSeconds: target.expiresInSeconds,
     requireReachable: target.requireReachable,
   })
+  if (isStopped(created)) throw new Error(`Pushary: no review was opened. ${AGENT_STOPPED}`)
   const review = pusharyAgentReviewSchema.parse({ ...binding, ...created, state: 'pending' })
   await target.store.save(review)
   return review

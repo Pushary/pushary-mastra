@@ -17,7 +17,7 @@ export const pusharyQuestionSchema = z.object({
 })
 
 export const pusharyAnswerSchema = z.object({
-  status: z.enum(['answered', 'expired', 'cancelled']),
+  status: z.enum(['answered', 'expired', 'cancelled', 'stopped']),
   value: z.string().nullable(),
   approved: z.boolean(),
 })

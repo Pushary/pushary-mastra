@@ -215,6 +215,8 @@ const workflow = createWorkflow({
 }).then(review).commit()
 ```
 
+If the agent was stopped, the step finishes without suspending and returns `status: 'stopped'` with `approved: false`. `openPusharyAgentReview` throws and saves no review. A `switch` over `PusharyAnswer['status']` needs a `stopped` case.
+
 Input includes `operationId`, `question`, `type`, optional select `options`, and an external ID unless configured on the step. Each operation ID must identify one business action/revision, including each foreach item. Resume its correlation label with `{ answer, status: 'answered' }`, or `{ answer: null, status: 'expired' }`. The legacy `{ answer }` form defaults to answered. Output adds `status` and permits a null value for expiration/cancellation. A later workflow step must explicitly check `approved` before a protected action; branching on a truthy text answer is not approval. Only your authenticated callback/reconciliation handler should supply resume data after validating the saved operation binding.
 
 ## Runtime requirements

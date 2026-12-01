@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.5.0
+
+An agent stopped in Pushary is told it was stopped. Nothing is approved. `stopped` is a new status: an exhaustive switch on it needs one more case.
+
 ## 0.4.2
 
 README: what you get after you sign in, plans, and links to the integration's pages. No code changes.

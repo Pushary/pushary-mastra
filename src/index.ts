@@ -7,6 +7,7 @@ import {
   createDurableDecision,
   type PusharyMastraConfig,
 } from './core'
+import { AGENT_STOPPED, STOPPED_STATUS, isStopped } from './stopped'
 
 export * from './core'
 export * from './approval'
@@ -47,6 +48,7 @@ export const createPusharyAskTool = (config: PusharyMastraConfig, opts: PusharyA
       approved: z.boolean(),
       value: z.string().nullable(),
       status: z.string(),
+      message: z.string().optional(),
     }),
     // Mastra v1: execute receives the validated input as the FIRST positional arg.
     execute: async ({ question, type, options }) => {
@@ -57,7 +59,12 @@ export const createPusharyAskTool = (config: PusharyMastraConfig, opts: PusharyA
         externalId: opts.externalId,
         node: opts.id ?? 'ask-human',
       })
-      return { approved: result.approved, value: result.value, status: result.status }
+      return {
+        approved: result.approved,
+        value: result.value,
+        status: result.status,
+        ...(isStopped(result) ? { message: AGENT_STOPPED } : {}),
+      }
     },
   })
 
@@ -106,7 +113,7 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
         if (!externalId) {
           throw new Error('pushary: externalId is required (set it on the step options or the step input).')
         }
-        const { decisionId, correlationId } = await createDurableDecision(config, {
+        const created = await createDurableDecision(config, {
           ...question,
           externalId,
           node: opts.id ?? 'pushary-approval',
@@ -115,6 +122,8 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
           expiresInSeconds: opts.expiresInSeconds,
           requireReachable: opts.requireReachable,
         })
+        if (isStopped(created)) return answerPusharyQuestion(question, STOPPED_STATUS, null)
+        const { decisionId, correlationId } = created
         return await suspend({ decisionId, correlationId }, { resumeLabel: correlationId })
       }
       return answerPusharyQuestion(question, resumeData.status, resumeData.answer)
