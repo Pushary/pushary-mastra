@@ -2,6 +2,23 @@
 
 Phone approvals for Mastra agents. Your agent asks, your user taps Approve or Deny.
 
+Let your users approve your Mastra agent's tool calls from their phone. They tap Approve or Deny on a push titled with your product name, and the tool runs only after a yes.
+
+Works with Mastra (`@mastra/core`) agents and workflows. For other frameworks, see [all Pushary integrations](https://github.com/Pushary).
+
+<p align="center">
+  <img src="https://pushary.com/press/readme/builder-approval-light.png" alt="An AI finance agent asks its user on their phone to approve sending $300 to a vendor, with Approve, Deny and Deny with note" width="720" />
+</p>
+
+[Try an approval in your browser, no account needed](https://pushary.com/try?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=pushary-mastra) · [Mastra docs](https://pushary.com/docs/agents/build/mastra?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=pushary-mastra)
+
+## Questions this answers
+
+- **How do I require human approval before a Mastra tool runs?** Mark the tool `requireApproval` and follow [Require approval before a tool executes](#require-approval-before-a-tool-executes). The run suspends until your user answers.
+- **Do my users need a Pushary account?** No. They install the free Pushary app and open your connect link once. They never sign up or pay.
+- **What happens if the user doesn't answer?** A decline, an expired question or no answer at all keeps the tool from running.
+- **Can I try it before signing up?** Yes. The [browser demo](https://pushary.com/try?utm_source=github&utm_medium=readme&utm_campaign=readme_aeo_dec3&utm_content=pushary-mastra) needs no account, and the [local run](#run-without-a-model-phone-account-or-network) needs no model, phone, account or network. Real phone delivery needs a Pushary Partner plan, from $99 a month.
+
 [Integration guide](https://pushary.com/human-in-the-loop-mastra?utm_source=github&utm_medium=oss-adapter&utm_campaign=pushary-mastra&utm_content=guide) · [Connect your customer’s phone](https://pushary.com/sign-up?from=agent&plan=partner&utm_source=github&utm_medium=oss-adapter&utm_campaign=pushary-mastra&utm_content=partner-start) · [Report a problem](https://github.com/Pushary/pushary-mastra/issues)
 
 ## What you need
