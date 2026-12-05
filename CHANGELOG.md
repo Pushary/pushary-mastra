@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.1
+
+Callbacks are verified once. `resolveTimestampedPusharyCallback` now comes from `@pushary/server/adapters` instead of a copy here, and it parses the body after the `Pushary-Signature` check instead of checking the signature a second time, so a callback signed close to the 300 second limit is no longer refused. Same name, same result. Requires `@pushary/server` 2.12.
+
 ## 0.6.0
 
 Callbacks can be verified with replay protection. `resolveTimestampedPusharyCallback(rawBody, signature, secret)` reads the `Pushary-Signature` header (`TIMESTAMPED_SIGNATURE_HEADER`) and refuses a body-only signature or a timestamp more than 300 seconds from now, so a captured callback cannot be replayed. `verifyTimestampedWebhookSignature` and `TIMESTAMPED_SIGNATURE_HEADER` are re-exported. `resolvePusharyCallback` is unchanged: switch your callback route to the new function and header. Requires `@pushary/server` 2.10.
