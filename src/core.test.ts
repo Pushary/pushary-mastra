@@ -4,6 +4,8 @@ import {
   askExternalUser,
   createDurableDecision,
   resolvePusharyCallback,
+  resolveTimestampedPusharyCallback,
+  TIMESTAMPED_SIGNATURE_HEADER,
   describeAnswer,
   isAffirmative,
   connect,
@@ -41,6 +43,9 @@ afterEach(() => {
 const CONFIG = { apiKey: 'pk_x.sk_y', baseUrl: 'https://pushary.com/api/v1/server' }
 const SECRET = 'whsec_test'
 const sign = (body: string) => createHmac('sha256', SECRET).update(body).digest('hex')
+const signTimestamped = (body: string, unixSeconds: number) =>
+  `t=${unixSeconds},v1=${createHmac('sha256', SECRET).update(`${unixSeconds}.${body}`).digest('hex')}`
+const nowSeconds = () => Math.floor(Date.now() / 1000)
 
 const ask = (r: Partial<AskResult>): AskResult => ({
   decisionId: 'd',
@@ -102,6 +107,31 @@ describe('resolvePusharyCallback', () => {
   it('rejects a bad signature', () => {
     const body = JSON.stringify({ correlationId: 'd1', answer: 'yes', answeredAt: '' })
     expect(resolvePusharyCallback(body, 'nope', SECRET)).toBeNull()
+  })
+})
+
+describe('resolveTimestampedPusharyCallback', () => {
+  const body = JSON.stringify({ correlationId: 'd1', answer: 'yes', answeredAt: '', context: 'run_1' })
+  it('reads the Pushary-Signature header', () => {
+    expect(TIMESTAMPED_SIGNATURE_HEADER).toBe('pushary-signature')
+  })
+  it('verifies a fresh timestamped signature, parses, folds approved', () => {
+    const out = resolveTimestampedPusharyCallback(body, signTimestamped(body, nowSeconds()), SECRET)
+    expect(out?.approved).toBe(true)
+    expect(out?.context).toBe('run_1')
+  })
+  it('refuses a replayed callback whose timestamp is past the tolerance', () => {
+    expect(resolveTimestampedPusharyCallback(body, signTimestamped(body, nowSeconds() - 301), SECRET)).toBeNull()
+  })
+  it('refuses a body-only signature moved into the timestamped header', () => {
+    expect(resolveTimestampedPusharyCallback(body, sign(body), SECRET)).toBeNull()
+  })
+  it('refuses a signature over a different body', () => {
+    const other = JSON.stringify({ correlationId: 'd1', answer: 'no', answeredAt: '' })
+    expect(resolveTimestampedPusharyCallback(body, signTimestamped(other, nowSeconds()), SECRET)).toBeNull()
+  })
+  it('refuses a missing signature', () => {
+    expect(resolveTimestampedPusharyCallback(body, null, SECRET)).toBeNull()
   })
 })
 

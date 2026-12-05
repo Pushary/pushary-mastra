@@ -169,11 +169,11 @@ Opening a review happens after native suspension, so the snapshot exists before 
 Verify the raw callback first. The callback's answer is not used as authority: the resume helper reads the current decision through the authenticated SDK, validates its saved binding and the returned question/options, and checks the native suspended call again. The API's cache may omit the recipient (`externalId: null`); that is accepted only when the authoritative context exactly matches the saved binding. A returned recipient must match. Mastra 1.59 does not expose a run ID inside the question tool's execution context, so the resume helper performs the run-level check; do not bypass it with a direct tool resume call.
 
 ```ts
-import { resolvePusharyCallback, resumePusharyAgentReview } from '@pushary/mastra'
+import { resolveTimestampedPusharyCallback, resumePusharyAgentReview } from '@pushary/mastra'
 
 export async function POST(request: Request) {
   const raw = await request.text()
-  const callback = resolvePusharyCallback(raw, request.headers.get('x-pushary-signature'), webhookSecret)
+  const callback = resolveTimestampedPusharyCallback(raw, request.headers.get('pushary-signature'), webhookSecret)
   if (!callback) return new Response('Invalid signature', { status: 401 })
 
   const saved = await reviewStore.get(callback.correlationId)

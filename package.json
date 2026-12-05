@@ -1,6 +1,6 @@
 {
   "name": "@pushary/mastra",
-  "version": "0.5.0",
+  "version": "0.6.0",
   "description": "Phone approvals for Mastra agents. Your agent asks, your user taps Approve or Deny.",
   "author": "Pushary <business@pushary.com>",
   "homepage": "https://pushary.com/human-in-the-loop-mastra",
@@ -43,7 +43,7 @@
     "test:live-http": "npm run build && node examples/verify-live-agent.mjs"
   },
   "dependencies": {
-    "@pushary/server": "^2.1.0"
+    "@pushary/server": "^2.10.0"
   },
   "peerDependencies": {
     "@mastra/core": ">=1.59.0 <2.0.0",

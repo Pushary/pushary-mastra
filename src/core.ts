@@ -5,14 +5,19 @@
 
 import {
   createAdapterKernel,
+  resolvePusharyCallback,
+  verifyTimestampedWebhookSignature,
   type AskHumanInput,
   type PusharyAdapterConfig,
+  type PusharyCallback,
 } from '@pushary/server/adapters'
 import type { AskResult, DecisionType } from '@pushary/server'
 
 export {
   SIGNATURE_HEADER,
+  TIMESTAMPED_SIGNATURE_HEADER,
   verifyWebhookSignature,
+  verifyTimestampedWebhookSignature,
   parseDecisionCallback,
   deterministicKey,
   describeAnswer,
@@ -39,6 +44,20 @@ export type PusharyMastraConfig = PusharyAdapterConfig
 
 /** One ask, as a tool or step hands it to the helpers. */
 export type PusharyAskInput = AskHumanInput
+
+/**
+ * Verify a callback from its `Pushary-Signature` header and parse it, or return
+ * null. Refuses a body-only signature and a timestamp more than 300 seconds from
+ * now, so a captured callback cannot be replayed.
+ */
+export const resolveTimestampedPusharyCallback = (
+  rawBody: string,
+  signature: string | null | undefined,
+  secret: string,
+): PusharyCallback | null =>
+  verifyTimestampedWebhookSignature(rawBody, signature, secret)
+    ? resolvePusharyCallback(rawBody, signature, secret)
+    : null
 
 const kernel = createAdapterKernel('the Mastra helpers')
 
