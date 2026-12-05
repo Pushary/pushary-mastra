@@ -1,5 +1,6 @@
 import { describe, it, expect, afterEach } from 'vitest'
 import { createHmac } from 'crypto'
+import { resolveTimestampedPusharyCallback as serverResolveTimestampedPusharyCallback } from '@pushary/server/adapters'
 import {
   askExternalUser,
   createDurableDecision,
@@ -149,5 +150,11 @@ describe('connect', () => {
     const res = await connect(CONFIG, 'user_1')
     expect(calls[0].url).toBe('https://pushary.com/api/v1/server/enroll')
     expect(res.universalLink).toBe('https://pushary.com/e/tok')
+  })
+})
+
+describe('shared callback resolver', () => {
+  it('is the server resolver, not a local copy', () => {
+    expect(resolveTimestampedPusharyCallback).toBe(serverResolveTimestampedPusharyCallback)
   })
 })
