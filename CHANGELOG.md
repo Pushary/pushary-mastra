@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.7.4
+
+README: how to protect a tool inside a sub-agent. Ask with `askExternalUser` inside the tool instead of relying on `requireApproval`, because Mastra lets the parent model resume a sub-agent that suspended during `generate`. New tests check that the tool runs only on a recorded yes. No code changes.
+
 ## 0.7.3
 
 Security: `pusharyApprovalStep` reads the decision back from Pushary when it resumes and uses that answer. Before, it trusted the answer in the resume data, so a model that named the suspended call could approve a workflow step itself. Runs that were suspended by an earlier version are checked the same way when they resume.

@@ -125,6 +125,37 @@ Each resumed generation is returned as `resolved[].output`. A customer-routing, 
 
 Without `policy: false`, the shared gate can resolve via policy. This blocking helper denies unanswered calls when its local wait ends. Use deferred reviews when the customer may answer after the request finishes.
 
+## Protect a tool inside a sub-agent
+
+Ask inside the tool when it runs in a sub-agent. Mastra's own `requireApproval` is not enough there: when a sub-agent suspends during `generate`, Mastra lets the parent model resume it, so a model that names the suspended call can approve the tool itself. We reproduced this on `@mastra/core` 1.68.0 and 1.91.0. Leave `requireApproval` off for that tool and check the answer before the action:
+
+```ts
+import { askExternalUser } from '@pushary/mastra'
+
+const issueRefund = createTool({
+  id: 'issue-refund',
+  description: 'Refund an order',
+  inputSchema: z.object({ orderId: z.string(), amount: z.number().positive() }),
+  execute: async ({ orderId, amount }) => {
+    const answer = await askExternalUser(config, {
+      question: `Refund ${amount} for order ${orderId}?`,
+      type: 'confirm',
+      externalId: authenticatedCustomer.id,
+      node: 'issue-refund',
+      expiresInSeconds: 60,
+    })
+    if (!answer.approved) return { refunded: false, status: answer.status }
+    return refundOrderIdempotently({ orderId, amount })
+  },
+})
+```
+
+The call waits up to 55 seconds, or your `timeoutMs`, and no answer means no refund. Every call asks again, so an earlier yes is never reused. `expiresInSeconds: 60` closes the question soon after the wait ends, because a later yes would not refund anything. If people need longer to answer, move the action out of the sub-agent and use `pusharyApprovalStep` in a workflow.
+
+Take the customer's ID from your authenticated request, never from the model.
+
+If you keep `requireApproval` on a sub-agent tool, keep Mastra's `autoResumeSuspendedTools` off, because that option puts the ID of the suspended call in the prompt. This lowers the risk but does not remove it.
+
 ## Defer agent reviews without holding a request open
 
 The agent remains a Mastra agent. Mastra persists its suspended execution; Pushary stores and delivers the question. Your application stores the small mapping between them and controls who may resume it.
@@ -245,7 +276,7 @@ On resume the step reads the decision back from Pushary and uses that answer, no
 
 This version requires `@pushary/server ^2.19.0`, Mastra `>=1.68.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Before Mastra 1.68.0 a model can write its own approval and run a gated action that nobody approved, without knowing the ID of the suspended call, so older versions are not supported. Configure Mastra with persistent storage for delayed answers.
 
-Keep Mastra's `autoResumeSuspendedTools` off for agents that use a sub-agent with a gated tool. A model that knows the ID of the suspended call can still approve that tool itself, also on 1.68.0 and 1.91.0, and that option puts the ID in the prompt. A tool gated by `pusharyRequireApproval` directly on the agent refused this call on 1.68.0, and `pusharyApprovalStep` refuses it from 0.7.3.
+A tool with `requireApproval` directly on the agent refused a model that named the suspended call on 1.68.0, and `pusharyApprovalStep` refuses it from 0.7.3. A tool inside a sub-agent needs [its own check](#protect-a-tool-inside-a-sub-agent).
 
 ## Run without a model, phone, account, or network
 

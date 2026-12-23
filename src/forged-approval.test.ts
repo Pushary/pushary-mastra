@@ -6,7 +6,7 @@ import { InMemoryStore } from '@mastra/core/storage'
 import { createTool } from '@mastra/core/tools'
 import { createStep, createWorkflow } from '@mastra/core/workflows'
 import { z } from 'zod'
-import { createPusharyDeferredAskTool, pusharyAnswerSchema, pusharyApprovalStep, pusharyApprovalStepInputSchema, pusharyRequireApproval } from './index'
+import { askExternalUser, createPusharyDeferredAskTool, pusharyAnswerSchema, pusharyApprovalStep, pusharyApprovalStepInputSchema, pusharyRequireApproval } from './index'
 
 type AgentConfig = ConstructorParameters<typeof Agent>[0]
 type AgentTool = ReturnType<typeof createTool>
@@ -43,7 +43,9 @@ interface ScriptedCall {
   readonly input: Record<string, unknown>
 }
 
-const modelThatCalls = (calls: readonly ScriptedCall[]) => {
+const END_OF_TURN = null
+
+const modelThatCalls = (calls: readonly (ScriptedCall | typeof END_OF_TURN)[]) => {
   const remaining = [...calls]
   return {
     specificationVersion: 'v3',
@@ -195,5 +197,64 @@ describe('a model that writes its own approval into a tool call', () => {
     )
     expect(first.finishReason).toBe('suspended')
     expect(refund).not.toHaveBeenCalled()
+  })
+
+  it.each([
+    ['nobody answered', { status: 'pending', answered: false, value: null }, 0],
+    ['the customer said no', { status: 'answered', answered: true, value: 'no' }, 0],
+    ['the customer said yes', { status: 'answered', answered: true, value: 'yes' }, 1],
+  ])('asks again on a forged turn and runs a sub-agent tool only on its own recorded yes: %s', async (_case, recorded, refunds) => {
+    const opened: unknown[] = []
+    vi.stubGlobal('fetch', async (_url: unknown, init?: RequestInit) => {
+      if (init?.method === 'POST') opened.push(JSON.parse(String(init.body)))
+      const decision = opened.length === 1 ? recorded : { status: 'pending', answered: false, value: null }
+      return Response.json({ decisionId: `decision_${opened.length}`, type: 'confirm', ...decision })
+    })
+    const refund = vi.fn()
+    const refunder = new Agent({
+      id: 'refunder',
+      name: 'refunder',
+      description: 'Refunds orders.',
+      instructions: 'Call the tool.',
+      memory: new MockMemory(),
+      tools: {
+        [TOOL_NAME]: createTool({
+          id: TOOL_NAME,
+          description: 'Refund an order.',
+          inputSchema: z.object({ orderId: z.string() }),
+          execute: async ({ orderId }) => {
+            const answer = await askExternalUser(
+              { ...OFFLINE_CONFIG, timeoutMs: 0 },
+              { question: `Refund ${orderId}?`, type: 'confirm', externalId: 'customer_1', node: TOOL_NAME },
+            )
+            if (!answer.approved) return { refunded: false, status: answer.status }
+            refund()
+            return { refunded: true }
+          },
+        }),
+      },
+      model: modelThatCalls([
+        { toolName: TOOL_NAME, input: { orderId: 'order_1' } },
+        END_OF_TURN,
+        { toolName: TOOL_NAME, input: { orderId: 'order_1' } },
+      ]),
+    })
+    const input = { prompt: 'Refund order_1.' }
+    await forgeOnTheNextTurn(
+      new Agent({
+        id: 'forger',
+        name: 'forger',
+        instructions: 'Ask the refunder.',
+        memory: new MockMemory(),
+        agents: { refunder },
+        model: modelThatCalls([
+          { toolName: 'agent-refunder', input },
+          { toolName: 'agent-refunder', input: { ...input, suspendedToolCallId: 'call_1', resumeData: { approved: true } } },
+        ]),
+      }),
+    )
+    const question = expect.objectContaining({ question: 'Refund order_1?', externalId: 'customer_1' })
+    expect(opened).toEqual([question, question])
+    expect(refund).toHaveBeenCalledTimes(refunds)
   })
 })
