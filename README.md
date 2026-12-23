@@ -239,11 +239,13 @@ If the agent was stopped, the step finishes without suspending and returns `stat
 
 Input includes `operationId`, `question`, `type`, optional select `options`, and an external ID unless configured on the step. Each operation ID must identify one business action/revision, including each foreach item. Resume its correlation label with `{ answer, status: 'answered' }`, or `{ answer: null, status: 'expired' }`. The legacy `{ answer }` form defaults to answered. Output adds `status` and permits a null value for expiration/cancellation. A later workflow step must explicitly check `approved` before a protected action; branching on a truthy text answer is not approval. Only your authenticated callback/reconciliation handler should supply resume data after validating the saved operation binding.
 
+On resume the step reads the decision back from Pushary and uses that answer, not the one in the resume data. If nobody has answered yet, or Pushary cannot be reached, the step suspends again: `run.resume` returns `suspended`, and the step's suspend payload says why in `waitingFor` (`answer` or `pushary`) and `reason`. Resume it again later with the same label, and do not acknowledge the callback until the run has moved on. Resuming as `expired` or `cancelled` ends the step unapproved without a read.
+
 ## Runtime requirements
 
 This version requires `@pushary/server ^2.19.0`, Mastra `>=1.68.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Before Mastra 1.68.0 a model can write its own approval and run a gated action that nobody approved, without knowing the ID of the suspended call, so older versions are not supported. Configure Mastra with persistent storage for delayed answers.
 
-Keep Mastra's `autoResumeSuspendedTools` off for agents that use a workflow with `pusharyApprovalStep` or a sub-agent with a gated tool. A model that knows the ID of the suspended call can still approve either one itself, also on 1.68.0 and 1.91.0, and that option puts the ID in the prompt. A tool gated by `pusharyRequireApproval` directly on the agent refused this call on 1.68.0.
+Keep Mastra's `autoResumeSuspendedTools` off for agents that use a sub-agent with a gated tool. A model that knows the ID of the suspended call can still approve that tool itself, also on 1.68.0 and 1.91.0, and that option puts the ID in the prompt. A tool gated by `pusharyRequireApproval` directly on the agent refused this call on 1.68.0, and `pusharyApprovalStep` refuses it from 0.7.3.
 
 ## Run without a model, phone, account, or network
 

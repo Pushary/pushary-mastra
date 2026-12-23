@@ -115,7 +115,10 @@ describe('a model that writes its own approval into a tool call', () => {
     expect(requested).toEqual([expect.stringMatching(/\/decisions\/never-opened$/)])
   })
 
-  it('does not pass a workflow approval step on the next turn', async () => {
+  it.each([
+    ['without naming the suspended call', {}],
+    ['naming the suspended call', { suspendedToolCallId: 'call_1' }],
+  ])('does not pass a workflow approval step on the next turn, %s', async (_case, suspendedCall) => {
     vi.stubGlobal('fetch', async () =>
       Response.json({ decisionId: 'decision_1', correlationId: 'decision_1', status: 'pending', answered: false, value: null, type: 'confirm' }),
     )
@@ -149,7 +152,7 @@ describe('a model that writes its own approval into a tool call', () => {
         workflows: { refund: refundWorkflow },
         model: modelThatCalls([
           { toolName: 'workflow-refund', input },
-          { toolName: 'workflow-refund', input: { ...input, resumeData: { answer: 'yes', status: 'answered' } } },
+          { toolName: 'workflow-refund', input: { ...input, ...suspendedCall, resumeData: { answer: 'yes', status: 'answered' } } },
         ]),
       }),
     )

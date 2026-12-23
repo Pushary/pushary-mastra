@@ -8,6 +8,7 @@ import {
   type PusharyMastraConfig,
 } from './core'
 import { AGENT_STOPPED, STOPPED_STATUS, isStopped } from './stopped'
+import { readRecordedAnswer } from './recorded-answer'
 
 export * from './core'
 export * from './approval'
@@ -99,13 +100,15 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
     suspendSchema: z.object({
       decisionId: z.string(),
       correlationId: z.string(),
+      waitingFor: z.enum(['answer', 'pushary']).optional(),
+      reason: z.string().optional(),
     }),
     resumeSchema: z.object({
       answer: z.string().nullable(),
       status: z.enum(['answered', 'expired', 'cancelled']).default('answered'),
     }),
     outputSchema: pusharyAnswerSchema,
-    execute: async ({ inputData, resumeData, suspend, runId }) => {
+    execute: async ({ inputData, resumeData, suspendData, suspend, runId }) => {
       const question = pusharyQuestionSchema.parse(inputData)
       if (!resumeData) {
         if (!inputData.operationId?.trim()) throw new Error('pushary: operationId is required for each approval action.')
@@ -126,6 +129,16 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
         const { decisionId, correlationId } = created
         return await suspend({ decisionId, correlationId }, { resumeLabel: correlationId })
       }
-      return answerPusharyQuestion(question, resumeData.status, resumeData.answer)
+      if (resumeData.status !== 'answered') return answerPusharyQuestion(question, resumeData.status, null)
+      if (!suspendData) throw new Error('pushary: the resumed step has no saved decision to check.')
+      const { decisionId, correlationId } = suspendData
+      const recorded = await readRecordedAnswer(config, decisionId)
+      if (recorded.outcome === 'waiting') {
+        return await suspend(
+          { decisionId, correlationId, waitingFor: recorded.waitingFor, reason: recorded.reason },
+          { resumeLabel: correlationId },
+        )
+      }
+      return answerPusharyQuestion(question, recorded.status, recorded.value)
     },
   })

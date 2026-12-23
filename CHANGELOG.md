@@ -1,5 +1,13 @@
 # Changelog
 
+## 0.7.3
+
+Security: `pusharyApprovalStep` reads the decision back from Pushary when it resumes and uses that answer. Before, it trusted the answer in the resume data, so a model that named the suspended call could approve a workflow step itself. Runs that were suspended by an earlier version are checked the same way when they resume.
+
+- If nobody has answered yet, or Pushary cannot be reached, the step suspends again instead of failing, and a later resume still works. The suspend payload gains `waitingFor` and `reason`. If your callback route treats every `run.resume` as final, make it retry when the result is `suspended`.
+- Resuming needs your `PUSHARY_API_KEY` and network access to Pushary. Resuming as `expired` or `cancelled` still ends the step unapproved without a read.
+- A gated tool inside a sub-agent still has this gap. Keep Mastra's `autoResumeSuspendedTools` off for those agents.
+
 ## 0.7.2
 
 Security: requires `@mastra/core` 1.68.0 or later. If you are on an older version, upgrade `@mastra/core` now. Before 1.68.0 a model could write its own approval as `resumeData` in a tool call and run an action that nobody approved:

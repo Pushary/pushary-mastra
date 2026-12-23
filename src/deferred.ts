@@ -1,8 +1,9 @@
 import { createTool } from '@mastra/core/tools'
-import { createPusharyServer, type CreateDecision } from '@pushary/server'
+import type { CreateDecision } from '@pushary/server'
 import { z } from 'zod'
 import { AGENT_STOPPED, isStopped } from './stopped'
 import { createDurableDecision, deterministicKey, type PusharyMastraConfig } from './core'
+import { pusharyClient } from './client'
 import { deriveParameters, renderApprovalQuestion } from '@pushary/server/adapters'
 import type { ApprovableAgent, SuspendedAgentRun, SuspendedToolCall } from './approval'
 import {
@@ -72,10 +73,6 @@ const decisionSchema = z.object({
   context: contextSchema,
 })
 
-const client = (config: PusharyMastraConfig) => createPusharyServer({
-  apiKey: config.apiKey ?? process.env.PUSHARY_API_KEY ?? '',
-  ...(config.baseUrl ? { baseUrl: config.baseUrl } : {}),
-})
 const bindingContext = (binding: PusharyAgentReviewBinding): string => {
   const { question, ...identity } = reviewBindingSchema.parse(binding)
   return contextSchema.parse(JSON.stringify({ ...identity, questionHash: fingerprintPusharyAction(question) }))
@@ -119,7 +116,7 @@ export const createPusharyDeferredAskTool = (
     if (!agent.resumeData) {
       return await agent.suspend({ pushary: 'question', externalId: externalIdSchema.parse(opts.externalId), request })
     }
-    const decision = decisionSchema.parse(await client(config).decisions.get(agent.resumeData.decisionId))
+    const decision = decisionSchema.parse(await pusharyClient(config).decisions.get(agent.resumeData.decisionId))
     const binding = reviewContextSchema.parse(JSON.parse(decision.context))
     const runtime = z.object({ runId: id.optional() }).parse(agent)
     if (binding.kind !== 'question' || binding.agentId !== agent.agentId || binding.toolCallId !== agent.toolCallId ||
@@ -218,7 +215,7 @@ export const resumePusharyAgentReview = async <TOutput>(
   if (review.state === 'completed') return { status: 'duplicate' }
   if (review.state === 'uncertain' || review.state === 'stale') return { status: review.state }
   if (review.state === 'resuming') return { status: 'busy' }
-  const decision = verifyDecision(await client(config).decisions.get(review.decisionId), review)
+  const decision = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
   if (decision.status === 'pending') return { status: 'pending' }
   const answer = answerPusharyQuestion(review.question, decision.status, decision.value)
   const scope = { threadId: review.threadId, resourceId: review.resourceId }
