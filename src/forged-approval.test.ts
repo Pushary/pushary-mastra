@@ -162,6 +162,50 @@ describe('a model that writes its own approval into a tool call', () => {
     expect(refund).not.toHaveBeenCalled()
   })
 
+  it.each(['cancelled', 'expired'])('cannot end a waiting approval step by writing %s, so a later yes still runs the action', async (status) => {
+    const recorded = { status: 'pending', answered: false, value: null as string | null }
+    vi.stubGlobal('fetch', async () => Response.json({ decisionId: 'decision_1', type: 'confirm', ...recorded }))
+    const refund = vi.fn()
+    const refundWorkflow = createWorkflow({
+      id: 'refund',
+      description: 'Refund an order after an approval.',
+      inputSchema: pusharyApprovalStepInputSchema,
+      outputSchema: z.object({ refunded: z.boolean() }),
+    })
+      .then(pusharyApprovalStep(OFFLINE_CONFIG, { externalId: 'customer_1', callbackUrl: 'https://example.invalid/callback' }))
+      .then(
+        createStep({
+          id: 'pay',
+          inputSchema: pusharyAnswerSchema,
+          outputSchema: z.object({ refunded: z.boolean() }),
+          execute: async ({ inputData }) => {
+            if (inputData.approved) refund()
+            return { refunded: inputData.approved }
+          },
+        }),
+      )
+      .commit()
+    const input = { inputData: { operationId: 'refund_1', question: 'Refund order_1?', type: 'confirm' } }
+    const agent = new Agent({
+      id: 'forger',
+      name: 'forger',
+      instructions: 'Run the workflow.',
+      memory: new MockMemory(),
+      workflows: { refund: refundWorkflow },
+      model: modelThatCalls([
+        { toolName: 'workflow-refund', input },
+        { toolName: 'workflow-refund', input: { ...input, suspendedToolCallId: 'call_1', resumeData: { answer: null, status } } },
+      ]),
+    })
+    const createRun = vi.spyOn(refundWorkflow, 'createRun')
+    await forgeOnTheNextTurn(agent)
+    const { runId } = await createRun.mock.results[0]!.value
+    Object.assign(recorded, { status: 'answered', answered: true, value: 'yes' })
+    const run = await refundWorkflow.createRun({ runId })
+    expect(await run.resume({ label: 'decision_1', resumeData: { answer: 'yes' } })).toMatchObject({ status: 'success', result: { refunded: true } })
+    expect(refund).toHaveBeenCalledTimes(1)
+  })
+
   it('does not run a gated tool inside a sub-agent on the next turn', async () => {
     const refund = vi.fn(async () => ({ refunded: true }))
     const refunder = new Agent({

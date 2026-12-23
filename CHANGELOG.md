@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.5
+
+`pusharyApprovalStep` no longer loses a later yes when a run is resumed too early or a read fails.
+
+- Resuming as `expired` or `cancelled` now reads the decision too. Before, a model that named the suspended call could write either status and end the wait, so a real yes that came later had nothing to resume. **If you resume as `expired` on your own timer, the step now stays `suspended` until the decision itself closes.** Pushary does not call back on expiry, so resume shortly after the decision's deadline and schedule another resume while the result is `suspended`. To end a wait early, cancel the decision before you resume.
+- When the read fails, the suspend payload gains `retryable` and `httpStatus`, so your code can stop retrying a missing API key, a wrong one (401), a key or plan without access (403) or a decision the key cannot find (404).
+- A reply the package cannot read suspends the step instead of failing the run.
+- README: `foreach` over a nested workflow that contains the step needs `concurrency: 1` or `@mastra/core` 1.72.0 or later. Older versions resume the wrong item when answers arrive out of order.
+
 ## 0.7.4
 
 README: how to protect a tool inside a sub-agent. Ask with `askExternalUser` inside the tool instead of relying on `requireApproval`, because Mastra lets the parent model resume a sub-agent that suspended during `generate`. New tests check that the tool runs only on a recorded yes. No code changes.

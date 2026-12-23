@@ -270,7 +270,15 @@ If the agent was stopped, the step finishes without suspending and returns `stat
 
 Input includes `operationId`, `question`, `type`, optional select `options`, and an external ID unless configured on the step. Each operation ID must identify one business action/revision, including each foreach item. Resume its correlation label with `{ answer, status: 'answered' }`, or `{ answer: null, status: 'expired' }`. The legacy `{ answer }` form defaults to answered. Output adds `status` and permits a null value for expiration/cancellation. A later workflow step must explicitly check `approved` before a protected action; branching on a truthy text answer is not approval. Only your authenticated callback/reconciliation handler should supply resume data after validating the saved operation binding.
 
-On resume the step reads the decision back from Pushary and uses that answer, not the one in the resume data. If nobody has answered yet, or Pushary cannot be reached, the step suspends again: `run.resume` returns `suspended`, and the step's suspend payload says why in `waitingFor` (`answer` or `pushary`) and `reason`. Resume it again later with the same label, and do not acknowledge the callback until the run has moved on. Resuming as `expired` or `cancelled` ends the step unapproved without a read.
+On resume the step reads the decision back from Pushary and uses that result, not the one in the resume data. This includes a resume as `expired` or `cancelled`: the step ends unapproved only when Pushary recorded that. To end a wait early, cancel the decision in Pushary first, then resume.
+
+If nobody has answered yet, or the read fails, the step suspends again: `run.resume` returns `suspended`, and the step's suspend payload says why in `waitingFor` (`answer` or `pushary`) and `reason`. Resume it again later with the same label, and do not acknowledge the callback until the run has moved on.
+
+Pushary calls back only when someone answers, not when a decision expires or is cancelled. If a run must end without an answer, resume it as `expired` on your own timer shortly after the decision's deadline, and schedule another resume while the result is `suspended`. `expiresInSeconds` accepts 60 seconds to 24 hours, and a workspace rule can replace it, so do not rely on a single resume at the exact deadline.
+
+When `waitingFor` is `pushary`, check `retryable` before you schedule another resume. `false` means the same request will keep failing, for example a missing API key, a wrong one (`httpStatus` 401), a key or plan without access (403) or a decision this key cannot find (404). Fix the cause and resume, or end the run with `run.cancel()`. Limit your retries when it is `true` too.
+
+If you run `foreach` over a nested workflow that contains this step, use `concurrency: 1` or `@mastra/core` 1.72.0 or later. Older versions resume the wrong item when answers arrive out of order, and the run fails. A `foreach` directly over the step works on every supported version.
 
 ## Runtime requirements
 

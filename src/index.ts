@@ -102,6 +102,8 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
       correlationId: z.string(),
       waitingFor: z.enum(['answer', 'pushary']).optional(),
       reason: z.string().optional(),
+      retryable: z.boolean().optional(),
+      httpStatus: z.number().optional(),
     }),
     resumeSchema: z.object({
       answer: z.string().nullable(),
@@ -129,15 +131,11 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
         const { decisionId, correlationId } = created
         return await suspend({ decisionId, correlationId }, { resumeLabel: correlationId })
       }
-      if (resumeData.status !== 'answered') return answerPusharyQuestion(question, resumeData.status, null)
       if (!suspendData) throw new Error('pushary: the resumed step has no saved decision to check.')
       const { decisionId, correlationId } = suspendData
       const recorded = await readRecordedAnswer(config, decisionId)
       if (recorded.outcome === 'waiting') {
-        return await suspend(
-          { decisionId, correlationId, waitingFor: recorded.waitingFor, reason: recorded.reason },
-          { resumeLabel: correlationId },
-        )
+        return await suspend({ decisionId, correlationId, ...recorded.waiting }, { resumeLabel: correlationId })
       }
       return answerPusharyQuestion(question, recorded.status, recorded.value)
     },
