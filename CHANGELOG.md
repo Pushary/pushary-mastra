@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.7.2
+
+Security: requires `@mastra/core` 1.68.0 or later. If you are on an older version, upgrade `@mastra/core` now. Before 1.68.0 a model could write its own approval as `resumeData` in a tool call and run an action that nobody approved:
+
+- on 1.59.0, a tool gated by `pusharyRequireApproval`, called directly
+- up to 1.67.0, on a later turn of the same conversation, a workflow with `pusharyApprovalStep` attached to an agent
+- up to 1.67.0, on a later turn, a gated tool inside a sub-agent
+
+New tests make each call listed above and check that the action does not run. The deferred ask tool reads the answer from Pushary, so it refused the forged answer on every version we tested.
+
+1.68.0 blocks these calls, but one gap remains. Keep Mastra's `autoResumeSuspendedTools` off for agents that use a workflow with `pusharyApprovalStep` or a sub-agent with a gated tool. A model that knows the ID of the suspended call can still approve either one itself, also on 1.68.0 and 1.91.0, and that option puts the ID in the prompt. A tool gated by `pusharyRequireApproval` directly on the agent refused this call on 1.68.0.
+
 ## 0.7.1
 
 README: if your customer misses the push, Pushary can call them and take a spoken yes or no, with the call minutes each Partner tier includes. The package description says so too. No code changes.

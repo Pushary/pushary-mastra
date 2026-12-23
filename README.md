@@ -169,7 +169,7 @@ Opening a review happens after native suspension, so the snapshot exists before 
 
 `callbackUrl` is optional for agent reviews. A polling worker can store the decision ID and call `resumePusharyAgentReview` later, without deploying a public callback endpoint. A `pending` result leaves the run suspended. Use the signed callback path below when you need immediate wake-up, with reconciliation as a fallback.
 
-Verify the raw callback first. The callback's answer is not used as authority: the resume helper reads the current decision through the authenticated SDK, validates its saved binding and the returned question/options, and checks the native suspended call again. The API's cache may omit the recipient (`externalId: null`); that is accepted only when the authoritative context exactly matches the saved binding. A returned recipient must match. Mastra 1.59 does not expose a run ID inside the question tool's execution context, so the resume helper performs the run-level check; do not bypass it with a direct tool resume call.
+Verify the raw callback first. The callback's answer is not used as authority: the resume helper reads the current decision through the authenticated SDK, validates its saved binding and the returned question/options, and checks the native suspended call again. The API's cache may omit the recipient (`externalId: null`); that is accepted only when the authoritative context exactly matches the saved binding. A returned recipient must match. Mastra does not expose a run ID inside the question tool's execution context, so the resume helper performs the run-level check; do not bypass it with a direct tool resume call.
 
 ```ts
 import { resolveTimestampedPusharyCallback, resumePusharyAgentReview } from '@pushary/mastra'
@@ -241,7 +241,9 @@ Input includes `operationId`, `question`, `type`, optional select `options`, and
 
 ## Runtime requirements
 
-This version requires `@pushary/server ^2.1.0`, Mastra `>=1.59.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Configure Mastra with persistent storage for delayed answers.
+This version requires `@pushary/server ^2.19.0`, Mastra `>=1.68.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Before Mastra 1.68.0 a model can write its own approval and run a gated action that nobody approved, without knowing the ID of the suspended call, so older versions are not supported. Configure Mastra with persistent storage for delayed answers.
+
+Keep Mastra's `autoResumeSuspendedTools` off for agents that use a workflow with `pusharyApprovalStep` or a sub-agent with a gated tool. A model that knows the ID of the suspended call can still approve either one itself, also on 1.68.0 and 1.91.0, and that option puts the ID in the prompt. A tool gated by `pusharyRequireApproval` directly on the agent refused this call on 1.68.0.
 
 ## Run without a model, phone, account, or network
 

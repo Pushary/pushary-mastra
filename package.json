@@ -1,6 +1,6 @@
 {
   "name": "@pushary/mastra",
-  "version": "0.7.1",
+  "version": "0.7.2",
   "description": "Phone approvals for Mastra agents. Your agent asks, your user taps Approve or Deny. Miss the push and Pushary can call them.",
   "author": "Pushary <business@pushary.com>",
   "homepage": "https://pushary.com/human-in-the-loop-mastra",
@@ -46,11 +46,11 @@
     "@pushary/server": "^2.19.0"
   },
   "peerDependencies": {
-    "@mastra/core": ">=1.59.0 <2.0.0",
+    "@mastra/core": ">=1.68.0 <2.0.0",
     "zod": "^3.25.0 || ^4.0.0"
   },
   "devDependencies": {
-    "@mastra/core": "1.59.0",
+    "@mastra/core": "1.68.0",
     "@mastra/libsql": "1.20.0",
     "@types/node": "^20.0.0",
     "tsup": "^8.0.0",
