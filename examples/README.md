@@ -35,6 +35,6 @@ Repeat with `deny`, `select` or `input` in both start and answer commands. Use a
 
 ## Bring this into your product
 
-Keep the existing application's job system and database. Adapt [the review store](review-store.mjs) and [agent example](durable-agent.mjs) to preserve the authenticated customer, exact tool call and draft version. Your application owns execution receipts and recovery. Follow the [integration contract](../README.md#defer-agent-reviews-without-holding-a-request-open) before using real business effects.
+Keep the existing application's job system and database. Use [a ready store](../README.md#store-the-reviews-in-your-database) for Postgres, libSQL or SQLite, and adapt the [agent example](durable-agent.mjs) to preserve the authenticated customer, exact tool call and draft version. Your application owns execution receipts and recovery. Follow the [integration contract](../README.md#defer-agent-reviews-without-holding-a-request-open) before using real business effects.
 
 For help, include your Node, Mastra and adapter versions, the command, and redacted expected/actual output in a [public issue](https://github.com/Pushary/pushary-mastra/issues).

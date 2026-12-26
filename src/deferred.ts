@@ -1,9 +1,10 @@
 import { createTool } from '@mastra/core/tools'
-import type { CreateDecision } from '@pushary/server'
+import { PusharyApiError, type CreateDecision } from '@pushary/server'
 import { z } from 'zod'
 import { AGENT_STOPPED, isStopped } from './stopped'
-import { createDurableDecision, deterministicKey, type PusharyMastraConfig } from './core'
+import { deterministicKey, type PusharyMastraConfig } from './core'
 import { pusharyClient } from './client'
+import { createReviewDecision, hasMedia, type PusharyReviewDelivery } from './decision'
 import { deriveParameters, renderApprovalQuestion } from '@pushary/server/adapters'
 import type { ApprovableAgent, SuspendedAgentRun, SuspendedToolCall } from './approval'
 import {
@@ -11,6 +12,7 @@ import {
   fingerprintPusharyAction,
   pusharyAnswerSchema,
   pusharyQuestionSchema,
+  type PusharyAnswer,
   type PusharyQuestion,
 } from './questions'
 
@@ -50,10 +52,19 @@ export interface PusharyAgentReviewStore {
   get(decisionId: string): Promise<PusharyAgentReview | null>
   claim(decisionId: string, runId: string): Promise<'claimed' | 'busy' | 'settled'>
   finish(decisionId: string, state: 'completed' | 'stale' | 'uncertain', reason?: string): Promise<void>
+  /** Every review saved for one tool call. Needed for several approvers. */
+  listForCall?(runId: string, toolCallId: string): Promise<readonly PusharyAgentReview[]>
+  /** Move a pending review to stale in one step. Do nothing when it is no longer pending. Needed for several approvers. */
+  supersede?(decisionId: string, reason: string): Promise<void>
+  /** Pending reviews ordered by decision ID, starting after `after`. Needed to check for missed answers. */
+  listPending?(page: { readonly after?: string; readonly limit: number }): Promise<readonly PusharyAgentReview[]>
 }
 
+/** A store that supports several approvers and the check for missed answers. */
+export type PusharyCompleteReviewStore = Required<PusharyAgentReviewStore>
+
 export interface ResumablePusharyAgent<TOutput = unknown> extends ApprovableAgent<TOutput> {
-  resumeGenerate(data: { decisionId: string }, options: { runId: string; toolCallId: string }): Promise<TOutput>
+  resumeGenerate(data: { decisionId: string; withdrawn?: true }, options: { runId: string; toolCallId: string }): Promise<TOutput>
 }
 
 const questionSuspensionSchema = z.object({
@@ -108,7 +119,7 @@ export const createPusharyDeferredAskTool = (
   description: opts.description ?? 'Ask this customer yes/no, a choice, or a written answer in the Pushary mobile app. Pauses until they answer.',
   inputSchema: pusharyQuestionSchema,
   suspendSchema: questionSuspensionSchema,
-  resumeSchema: z.object({ decisionId: id }),
+  resumeSchema: z.object({ decisionId: id, withdrawn: z.literal(true).optional() }),
   outputSchema: pusharyAnswerSchema,
   execute: async (request, context) => {
     const agent = context?.agent
@@ -124,28 +135,31 @@ export const createPusharyDeferredAskTool = (
       binding.inputHash !== fingerprintPusharyAction(request) || binding.questionHash !== fingerprintPusharyAction(request)) {
       throw new Error('Pushary: resumed question does not match this customer and tool call.')
     }
+    if (agent.resumeData.withdrawn) return answerPusharyQuestion(request, 'cancelled', null)
     const verified = verifyDecision(decision, { ...binding, question: request, decisionId: agent.resumeData.decisionId })
     if (verified.status === 'pending') throw new Error('Pushary: the customer has not answered yet.')
     return answerPusharyQuestion(request, verified.status, verified.value)
   },
 })
 
+export interface PusharyAgentReviewTarget extends PusharyReviewDelivery {
+  readonly agent: ApprovableAgent
+  readonly agentId: string
+  readonly runId: string
+  readonly toolCallId: string
+  readonly externalId: string
+  readonly actionVersion: string
+  readonly store: PusharyAgentReviewStore
+  readonly callbackUrl?: string
+  readonly question?: string
+  readonly subject?: Pick<CreateDecision, 'parameters' | 'presentation' | 'toolTarget' | 'actor' | 'environment'>
+  readonly expiresInSeconds?: number
+  readonly requireReachable?: boolean
+}
+
 export const openPusharyAgentReview = async (
   config: PusharyMastraConfig,
-  target: {
-    agent: ApprovableAgent
-    agentId: string
-    runId: string
-    toolCallId: string
-    externalId: string
-    actionVersion: string
-    store: PusharyAgentReviewStore
-    callbackUrl?: string
-    question?: string
-    subject?: Pick<CreateDecision, 'parameters' | 'presentation' | 'toolTarget' | 'actor' | 'environment'>
-    expiresInSeconds?: number
-    requireReachable?: boolean
-  },
+  target: PusharyAgentReviewTarget,
 ): Promise<PusharyAgentReview> => {
   const run = (await target.agent.listSuspendedRuns()).runs.find((item) => item.runId === target.runId)
   const toolCall = run?.toolCalls.find((item) => item.toolCallId === target.toolCallId)
@@ -157,6 +171,7 @@ export const openPusharyAgentReview = async (
     question: target.question ?? renderApprovalQuestion(toolCall.toolName, toolCall.args),
   }
   const subject = { ...target.subject, parameters: target.subject?.parameters ?? deriveParameters(toolCall.args) }
+  const media = { images: target.images, video: target.video }
   const binding = reviewBindingSchema.parse({
     version: 1,
     agentId: target.agentId,
@@ -167,17 +182,22 @@ export const openPusharyAgentReview = async (
     actionVersion: target.actionVersion,
     kind: toolCall.requiresApproval ? 'approval' : 'question',
     inputHash: fingerprintPusharyAction(toolInput(toolCall)),
-    subjectHash: fingerprintPusharyAction(subject),
+    subjectHash: fingerprintPusharyAction(hasMedia(media) ? { ...subject, ...media } : subject),
     question,
     threadId: run.threadId,
     resourceId: run.resourceId,
   })
   const context = bindingContext(binding)
-  const created = await createDurableDecision(config, {
+  const created = await createReviewDecision(config, {
     ...question,
     ...subject,
+    ...media,
+    audience: target.audience,
+    remind: target.remind,
+    escalate: target.escalate,
+    sandboxOutcome: target.sandboxOutcome,
     externalId: binding.externalId,
-    node: binding.toolName,
+    toolName: binding.toolName,
     context,
     idempotencyKey: deterministicKey([context]),
     callbackUrl: target.callbackUrl,
@@ -185,70 +205,303 @@ export const openPusharyAgentReview = async (
     requireReachable: target.requireReachable,
   })
   if (isStopped(created)) throw new Error(`Pushary: no review was opened. ${AGENT_STOPPED}`)
-  const review = pusharyAgentReviewSchema.parse({ ...binding, ...created, state: 'pending' })
+  const review = pusharyAgentReviewSchema.parse({
+    ...binding,
+    decisionId: created.decisionId,
+    correlationId: created.decisionId,
+    state: 'pending',
+  })
   await target.store.save(review)
   return review
 }
 
+export interface ClosedPusharyReview {
+  readonly decisionId: string
+  readonly externalId: string
+  /** False when the question could not be closed. It is tried again by the next check for missed answers. */
+  readonly closed: boolean
+  readonly reason?: string
+}
+
 export type PusharyAgentResumeOutcome<TOutput> =
-  | { status: 'resumed'; review: PusharyAgentReview; output: TOutput; pending: readonly SuspendedAgentRun[]; discoveryError?: string }
+  | {
+      status: 'resumed'
+      review: PusharyAgentReview
+      /** Who decided is `review.externalId`. `answer.status` tells a "no" from a question nobody answered. */
+      answer: PusharyAnswer
+      output: TOutput
+      pending: readonly SuspendedAgentRun[]
+      discoveryError?: string
+      /** Questions to other approvers of the same call, closed because this answer came first. */
+      closed?: readonly ClosedPusharyReview[]
+    }
   | { status: 'uncertain'; reason?: string; output?: TOutput; persistenceError?: string }
   | { status: 'pending' | 'busy' | 'duplicate' | 'unknown' | 'stale'; reason?: string }
 
-export const resumePusharyAgentReview = async <TOutput>(
-  config: PusharyMastraConfig,
-  target: {
-    agent: ResumablePusharyAgent<TOutput>
-    agentId: string
-    externalId: string
-    decisionId: string
-    store: PusharyAgentReviewStore
-    currentActionVersion: (review: PusharyAgentReview) => Promise<string>
-  },
-): Promise<PusharyAgentResumeOutcome<TOutput>> => {
+export interface PusharyAgentResumeTarget<TOutput> {
+  readonly agent: ResumablePusharyAgent<TOutput>
+  readonly agentId: string
+  readonly externalId: string
+  readonly decisionId: string
+  readonly store: PusharyAgentReviewStore
+  readonly currentActionVersion: (review: PusharyAgentReview) => Promise<string>
+}
+
+type SavedReviewTarget = Pick<PusharyAgentResumeTarget<unknown>, 'agentId' | 'externalId' | 'decisionId' | 'store'>
+
+type OpenedReview =
+  | { readonly open: true; readonly review: PusharyAgentReview }
+  | { readonly open: false; readonly status: 'unknown' | 'duplicate' | 'uncertain' | 'stale' | 'busy' }
+
+type SettledCall<TOutput> =
+  | { status: 'stale' }
+  | { status: 'uncertain'; reason: string; output?: TOutput; persistenceError?: string }
+  | { status: 'resumed'; review: PusharyAgentReview; output: TOutput; pending: readonly SuspendedAgentRun[]; discoveryError?: string }
+
+const ANSWERED_BY_ANOTHER_APPROVER = 'Another approver answered first.'
+const STILL_OPEN = 'Pushary could not close the question.'
+const CLOSED_STATUSES: ReadonlySet<string> = new Set(['answered', 'expired', 'cancelled'])
+const NOT_FOUND = 404
+const CALL_CHANGED = 'The call or business action changed before resumption.'
+const WITHDRAWN = 'The request was withdrawn.'
+
+const messageOf = (error: unknown): string => error instanceof Error ? error.message : String(error)
+
+const readSavedReview = async (target: SavedReviewTarget): Promise<OpenedReview> => {
   const saved = await target.store.get(id.parse(target.decisionId))
-  if (!saved) return { status: 'unknown' }
+  if (!saved) return { open: false, status: 'unknown' }
   const review = pusharyAgentReviewSchema.parse(saved)
   if (review.agentId !== target.agentId || review.externalId !== target.externalId || review.decisionId !== target.decisionId) {
     throw new Error('Pushary: review belongs to a different customer or agent.')
   }
-  if (review.state === 'completed') return { status: 'duplicate' }
-  if (review.state === 'uncertain' || review.state === 'stale') return { status: review.state }
-  if (review.state === 'resuming') return { status: 'busy' }
-  const decision = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
-  if (decision.status === 'pending') return { status: 'pending' }
-  const answer = answerPusharyQuestion(review.question, decision.status, decision.value)
+  switch (review.state) {
+    case 'completed': return { open: false, status: 'duplicate' }
+    case 'resuming': return { open: false, status: 'busy' }
+    case 'uncertain':
+    case 'stale': return { open: false, status: review.state }
+    case 'pending': return { open: true, review }
+  }
+}
+
+const otherReviewsOfCall = async (store: PusharyAgentReviewStore, review: PusharyAgentReview): Promise<readonly PusharyAgentReview[]> =>
+  (await store.listForCall?.(review.runId, review.toolCallId) ?? []).filter((other) => other.decisionId !== review.decisionId)
+
+const isPending = (review: PusharyAgentReview): boolean => review.state === 'pending'
+const isCompleted = (review: PusharyAgentReview): boolean => review.state === 'completed'
+const isForSameVersionAs = (review: PusharyAgentReview) => (other: PusharyAgentReview): boolean =>
+  other.actionVersion === review.actionVersion
+
+interface QuestionClosing {
+  readonly review: PusharyAgentReview
+  readonly result: ClosedPusharyReview
+  /** Pushary confirmed that this request closed the question, so nobody answered it before. */
+  readonly closedUnanswered: boolean
+}
+
+const isNotFound = (error: unknown): boolean => error instanceof PusharyApiError && error.status === NOT_FOUND
+
+const closeQuestion = async (config: PusharyMastraConfig, review: PusharyAgentReview): Promise<QuestionClosing> => {
+  const { decisionId, externalId } = review
+  try {
+    const { cancelled, status } = await pusharyClient(config).decisions.cancel(decisionId)
+    return cancelled || CLOSED_STATUSES.has(status)
+      ? { review, result: { decisionId, externalId, closed: true }, closedUnanswered: cancelled }
+      : { review, result: { decisionId, externalId, closed: false, reason: STILL_OPEN }, closedUnanswered: false }
+  } catch (error) {
+    if (isNotFound(error)) return { review, result: { decisionId, externalId, closed: true }, closedUnanswered: true }
+    return { review, result: { decisionId, externalId, closed: false, reason: messageOf(error) }, closedUnanswered: false }
+  }
+}
+
+const recordAsSuperseded = async (
+  store: PusharyAgentReviewStore,
+  { review, result }: QuestionClosing,
+  reason: string,
+): Promise<ClosedPusharyReview> => {
+  if (!result.closed) return result
+  try {
+    await store.supersede?.(review.decisionId, reason)
+    return result
+  } catch (error) {
+    return { ...result, closed: false, reason: messageOf(error) }
+  }
+}
+
+const recordAllAsSuperseded = (
+  store: PusharyAgentReviewStore,
+  closings: readonly QuestionClosing[],
+  reason: string,
+): Promise<readonly ClosedPusharyReview[]> =>
+  Promise.all(closings.map((closing) => recordAsSuperseded(store, closing, reason)))
+
+interface OtherAnswer {
+  readonly review: PusharyAgentReview
+  readonly status: 'waiting' | 'yes' | 'no' | 'none'
+}
+
+const readOtherAnswer = async (config: PusharyMastraConfig, review: PusharyAgentReview): Promise<OtherAnswer> => {
+  try {
+    const { status, value } = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
+    if (status === 'pending') return { review, status: 'waiting' }
+    if (status !== 'answered') return { review, status: 'none' }
+    return { review, status: answerPusharyQuestion(review.question, status, value).approved ? 'yes' : 'no' }
+  } catch (error) {
+    if (isNotFound(error)) return { review, status: 'none' }
+    throw error
+  }
+}
+
+type ApprovalClearance =
+  | { readonly cleared: true; readonly closings: readonly QuestionClosing[] }
+  | { readonly cleared: false; readonly refusedBy: PusharyAgentReview }
+
+/**
+ * Close every other question before a yes runs the action, so no recorded no can be missed. A
+ * question that Pushary did not confirm as closed is read once more. Throws when someone could still
+ * say no: nothing is claimed yet, so the same answer can be applied later.
+ */
+const clearOtherApprovers = async (config: PusharyMastraConfig, others: readonly PusharyAgentReview[]): Promise<ApprovalClearance> => {
+  const closings = await Promise.all(others.map((other) => closeQuestion(config, other)))
+  const unconfirmed = closings.filter(({ closedUnanswered }) => !closedUnanswered)
+  const answers = await Promise.all(unconfirmed.map(({ review }) => readOtherAnswer(config, review)))
+  const refusal = answers.find(({ status }) => status === 'no')
+  if (refusal) return { cleared: false, refusedBy: refusal.review }
+  const waiting = answers.find(({ status }) => status === 'waiting')
+  if (waiting) throw new Error(`Pushary: the question to ${waiting.review.externalId} could not be closed, so nothing was approved yet.`)
+  return {
+    cleared: true,
+    closings: closings.map((closing) => ({ ...closing, result: { decisionId: closing.review.decisionId, externalId: closing.review.externalId, closed: true } })),
+  }
+}
+
+const settleClaimedCall = async <TOutput>(
+  target: Pick<PusharyAgentResumeTarget<TOutput>, 'agent' | 'store'>,
+  review: PusharyAgentReview,
+  isCurrent: (run: SuspendedAgentRun | undefined) => Promise<boolean>,
+  answerCall: (call: { runId: string; toolCallId: string }) => Promise<TOutput>,
+): Promise<SettledCall<TOutput>> => {
   const scope = { threadId: review.threadId, resourceId: review.resourceId }
-  const claimed = await target.store.claim(review.decisionId, review.runId)
-  if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
   let output: TOutput | undefined
   try {
     const current = (await target.agent.listSuspendedRuns(scope)).runs.find((run) => run.runId === review.runId)
-    if (!sameCall(review, current) || await target.currentActionVersion(review) !== review.actionVersion) {
-      await target.store.finish(review.decisionId, 'stale', 'The call or business action changed before resumption.')
+    if (!await isCurrent(current)) {
+      await target.store.finish(review.decisionId, 'stale', CALL_CHANGED)
       return { status: 'stale' }
     }
-    const call = { runId: review.runId, toolCallId: review.toolCallId }
-    output = review.kind === 'question'
-      ? await target.agent.resumeGenerate({ decisionId: review.decisionId }, call)
-      : answer.approved
-        ? await target.agent.approveToolCallGenerate(call)
-        : await target.agent.declineToolCallGenerate({ ...call, reason: decision.status === 'answered' ? 'The customer declined.' : `The review ${decision.status}.` })
+    output = await answerCall({ runId: review.runId, toolCallId: review.toolCallId })
     await target.store.finish(review.decisionId, 'completed')
+    const completed: PusharyAgentReview = { ...review, state: 'completed' }
     try {
       const pending = (await target.agent.listSuspendedRuns(scope)).runs.filter((run) => run.runId === review.runId)
       if (suspendedOutput.safeParse(output).success && pending.length === 0) throw new Error('Mastra returned a suspension but its snapshot is not discoverable.')
-      return { status: 'resumed', review: { ...review, state: 'completed' }, output, pending }
+      return { status: 'resumed', review: completed, output, pending }
     } catch (error) {
-      return { status: 'resumed', review: { ...review, state: 'completed' }, output, pending: [], discoveryError: error instanceof Error ? error.message : String(error) }
+      return { status: 'resumed', review: completed, output, pending: [], discoveryError: messageOf(error) }
     }
   } catch (error) {
-    const reason = error instanceof Error ? error.message : String(error)
+    const reason = messageOf(error)
     try {
       await target.store.finish(review.decisionId, 'uncertain', reason)
       return { status: 'uncertain', reason, output }
     } catch (persistenceError) {
-      return { status: 'uncertain', reason, output, persistenceError: persistenceError instanceof Error ? persistenceError.message : String(persistenceError) }
+      return { status: 'uncertain', reason, output, persistenceError: messageOf(persistenceError) }
     }
   }
+}
+
+export const closeSupersededReview = async (
+  config: PusharyMastraConfig,
+  store: PusharyAgentReviewStore,
+  review: PusharyAgentReview,
+): Promise<ClosedPusharyReview> => recordAsSuperseded(store, await closeQuestion(config, review), ANSWERED_BY_ANOTHER_APPROVER)
+
+export const callIsAlreadyDecided = async (store: PusharyAgentReviewStore, review: PusharyAgentReview): Promise<boolean> =>
+  (await otherReviewsOfCall(store, review)).some(isCompleted)
+
+export const resumePusharyAgentReview = async <TOutput>(
+  config: PusharyMastraConfig,
+  target: PusharyAgentResumeTarget<TOutput>,
+): Promise<PusharyAgentResumeOutcome<TOutput>> => {
+  const saved = await readSavedReview(target)
+  if (!saved.open) return { status: saved.status }
+  const { review } = saved
+  const others = await otherReviewsOfCall(target.store, review)
+  if (others.some(isCompleted)) {
+    const { closed, reason } = await closeSupersededReview(config, target.store, review)
+    return closed ? { status: 'stale', reason: ANSWERED_BY_ANOTHER_APPROVER } : { status: 'busy', reason }
+  }
+  const openOthers = others.filter(isPending)
+  const decision = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
+  if (decision.status === 'pending') return { status: 'pending' }
+  const answer = answerPusharyQuestion(review.question, decision.status, decision.value)
+  const sameVersion = openOthers.filter(isForSameVersionAs(review))
+  if (answer.status !== 'answered') {
+    const otherAnswers = await Promise.all(sameVersion.map((other) => readOtherAnswer(config, other)))
+    if (otherAnswers.some(({ status }) => status !== 'none')) return { status: 'pending' }
+  }
+  let closings: readonly QuestionClosing[] = []
+  if (answer.approved) {
+    const clearance = await clearOtherApprovers(config, sameVersion)
+    if (!clearance.cleared) {
+      const { externalId, decisionId } = clearance.refusedBy
+      return resumePusharyAgentReview(config, { ...target, externalId, decisionId })
+    }
+    closings = clearance.closings
+  }
+  const alreadyClosed = new Set(closings.map((closing) => closing.review))
+  const claimed = await target.store.claim(review.decisionId, review.runId)
+  if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
+
+  const settled = await settleClaimedCall(
+    target,
+    review,
+    async (run) => sameCall(review, run) && await target.currentActionVersion(review) === review.actionVersion,
+    async (call) => {
+      const rest = openOthers.filter((other) => !alreadyClosed.has(other))
+      closings = [...closings, ...await Promise.all(rest.map((other) => closeQuestion(config, other)))]
+      if (review.kind === 'question') return target.agent.resumeGenerate({ decisionId: review.decisionId }, call)
+      return answer.approved
+        ? target.agent.approveToolCallGenerate(call)
+        : target.agent.declineToolCallGenerate({ ...call, reason: decision.status === 'answered' ? 'The customer declined.' : `The review ${decision.status}.` })
+    },
+  )
+  if (settled.status !== 'resumed') return settled
+  if (openOthers.length === 0) return { ...settled, answer }
+  return { ...settled, answer, closed: await recordAllAsSuperseded(target.store, closings, ANSWERED_BY_ANOTHER_APPROVER) }
+}
+
+export type PusharyWithdrawOutcome<TOutput> =
+  | { status: 'withdrawn'; review: PusharyAgentReview; output: TOutput; pending: readonly SuspendedAgentRun[]; discoveryError?: string }
+  | { status: 'uncertain'; reason?: string; output?: TOutput; persistenceError?: string }
+  | { status: 'busy' | 'duplicate' | 'unknown' | 'stale' }
+
+/**
+ * Take a request back: close every open question about this tool call, then decline the call. A yes
+ * that arrives while you withdraw does not run the action. `duplicate` means the call was already
+ * decided, and `busy` means an answer is being applied right now.
+ */
+export const withdrawPusharyAgentReview = async <TOutput>(
+  config: PusharyMastraConfig,
+  target: Omit<PusharyAgentResumeTarget<TOutput>, 'currentActionVersion'> & { readonly reason?: string },
+): Promise<PusharyWithdrawOutcome<TOutput>> => {
+  const saved = await readSavedReview(target)
+  if (!saved.open) return { status: saved.status }
+  const { review } = saved
+  const openOthers = (await otherReviewsOfCall(target.store, review)).filter(isPending)
+  const own = (await closeQuestion(config, review)).result
+  if (!own.closed) throw new Error(`Pushary: the question could not be closed, so nothing was withdrawn. ${own.reason}`)
+  const closings = await Promise.all(openOthers.map((other) => closeQuestion(config, other)))
+  const claimed = await target.store.claim(review.decisionId, review.runId)
+  if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
+  const settled = await settleClaimedCall(
+    target,
+    review,
+    async (run) => sameCall(review, run),
+    (call) => review.kind === 'question'
+      ? target.agent.resumeGenerate({ decisionId: review.decisionId, withdrawn: true }, call)
+      : target.agent.declineToolCallGenerate({ ...call, reason: target.reason ?? WITHDRAWN }),
+  )
+  if (settled.status !== 'resumed') return settled
+  await recordAllAsSuperseded(target.store, closings, WITHDRAWN)
+  return { ...settled, status: 'withdrawn' }
 }

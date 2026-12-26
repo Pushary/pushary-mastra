@@ -1,5 +1,19 @@
 # Changelog
 
+## 0.8.0
+
+Reviews that wait for an answer need less of your own code, and more than one person can approve. Code written for 0.7 keeps working.
+
+- **Ready stores.** `createPusharyPostgresStore`, `createPusharyLibsqlStore` and `createPusharySqliteStore` keep reviews in your own database. `setup()` creates the table, and `pusharyReviewTableSql()` returns the SQL for your migrations. `listUnresolved()` names runs that stopped partway.
+- **Several approvers.** `openPusharyAgentReviews` asks up to 10 people about one tool call. The first answer decides and the other questions close. A no counts before a yes that has not run yet.
+- **Missed answers.** `checkPusharyAgentReviews` resumes every run that has an answer or whose question expired. Run it on a schedule, or use it without a callback URL.
+- **Withdraw.** `withdrawPusharyAgentReview` closes the open questions about a tool call and declines it.
+- **Pictures and video.** Reviews and `pusharyApprovalStep` accept `images` and `video`. `uploadPusharyMedia` uploads a file.
+- **More settings per question.** Reviews and `pusharyApprovalStep` accept `audience`, `remind`, `escalate` and `sandboxOutcome`.
+- **Live key check.** `requirePusharyLiveKey` throws when the key is a sandbox key, which answers by itself.
+- A resumed review now returns `answer`, so your code can tell a no from no answer.
+- Requires `@pushary/server` 2.28.0 or later.
+
 ## 0.7.5
 
 `pusharyApprovalStep` no longer loses a later yes when a run is resumed too early or a read fails.

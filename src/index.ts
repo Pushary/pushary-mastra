@@ -4,15 +4,39 @@ import { z } from 'zod'
 import {
   deterministicKey,
   askExternalUser,
-  createDurableDecision,
   type PusharyMastraConfig,
 } from './core'
 import { AGENT_STOPPED, STOPPED_STATUS, isStopped } from './stopped'
 import { readRecordedAnswer } from './recorded-answer'
+import { createReviewDecision, hasMedia, type PusharyReviewDelivery } from './decision'
 
 export * from './core'
 export * from './approval'
-export * from './deferred'
+export {
+  createPusharyDeferredAskTool,
+  openPusharyAgentReview,
+  pusharyAgentReviewSchema,
+  resumePusharyAgentReview,
+  withdrawPusharyAgentReview,
+} from './deferred'
+export type {
+  ClosedPusharyReview,
+  PusharyAgentResumeOutcome,
+  PusharyAgentResumeTarget,
+  PusharyAgentReview,
+  PusharyAgentReviewBinding,
+  PusharyAgentReviewStore,
+  PusharyAgentReviewTarget,
+  PusharyCompleteReviewStore,
+  PusharyWithdrawOutcome,
+  ResumablePusharyAgent,
+} from './deferred'
+export * from './approvers'
+export * from './missed-answers'
+export * from './review-store'
+export * from './live-key'
+export { uploadPusharyMedia } from './decision'
+export type { PusharyReviewDelivery, PusharyReviewMedia } from './decision'
 export * from './questions'
 
 import { answerPusharyQuestion, fingerprintPusharyAction, pusharyAnswerSchema, pusharyQuestionSchema } from './questions'
@@ -69,7 +93,7 @@ export const createPusharyAskTool = (config: PusharyMastraConfig, opts: PusharyA
     },
   })
 
-export interface PusharyApprovalStepOptions {
+export interface PusharyApprovalStepOptions extends Omit<PusharyReviewDelivery, 'images' | 'video'> {
   /**
    * Where Pushary POSTs the signed callback. Store your `correlationId -> runId` map
    * and drive `run.resume` from a route that receives it.
@@ -85,12 +109,16 @@ export interface PusharyApprovalStepOptions {
   readonly id?: string
 }
 
+const mediaReferenceSchema = z.object({ id: z.string().min(1), label: z.string().min(1) })
+
 export const pusharyApprovalStepInputSchema = z.object({
   operationId: z.string().refine((value) => value.trim().length > 0, 'Operation ID cannot be blank.').describe('Unique action identity, stable on retries; distinct for each loop/foreach operation.'),
   question: z.string().trim().min(1).max(500),
   type: z.enum(['confirm', 'select', 'input']).default('confirm'),
   options: z.array(z.string().min(1).max(200)).max(20).optional(),
   externalId: z.string().optional(),
+  images: z.array(mediaReferenceSchema).max(2).optional(),
+  video: mediaReferenceSchema.optional(),
 })
 
 export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyApprovalStepOptions) =>
@@ -118,17 +146,30 @@ export const pusharyApprovalStep = (config: PusharyMastraConfig, opts: PusharyAp
         if (!externalId) {
           throw new Error('pushary: externalId is required (set it on the step options or the step input).')
         }
-        const created = await createDurableDecision(config, {
+        const media = { images: inputData.images, video: inputData.video }
+        const created = await createReviewDecision(config, {
           ...question,
+          ...media,
+          audience: opts.audience,
+          remind: opts.remind,
+          escalate: opts.escalate,
+          sandboxOutcome: opts.sandboxOutcome,
           externalId,
-          node: opts.id ?? 'pushary-approval',
-          idempotencyKey: deterministicKey([runId, opts.id ?? 'pushary-approval', externalId, inputData.operationId, fingerprintPusharyAction(question)]),
+          toolName: opts.id ?? 'pushary-approval',
+          idempotencyKey: deterministicKey([
+            runId,
+            opts.id ?? 'pushary-approval',
+            externalId,
+            inputData.operationId,
+            fingerprintPusharyAction(hasMedia(media) ? { ...question, ...media } : question),
+          ]),
           callbackUrl: opts.callbackUrl,
           expiresInSeconds: opts.expiresInSeconds,
           requireReachable: opts.requireReachable,
         })
         if (isStopped(created)) return answerPusharyQuestion(question, STOPPED_STATUS, null)
-        const { decisionId, correlationId } = created
+        const { decisionId } = created
+        const correlationId = decisionId
         return await suspend({ decisionId, correlationId }, { resumeLabel: correlationId })
       }
       if (!suspendData) throw new Error('pushary: the resumed step has no saved decision to check.')

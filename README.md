@@ -159,7 +159,7 @@ If you keep `requireApproval` on a sub-agent tool, keep Mastra's `autoResumeSusp
 
 ## Defer agent reviews without holding a request open
 
-The agent remains a Mastra agent. Mastra persists its suspended execution; Pushary stores and delivers the question. Your application stores the small mapping between them and controls who may resume it.
+The agent remains a Mastra agent. Mastra persists its suspended execution; Pushary stores and delivers the question. Your database keeps the small mapping between them, in [a store this package provides](#store-the-reviews-in-your-database), and your application controls who may resume it.
 
 For protected actions, keep `requireApproval: true`. For questions, install the deferred ask tool:
 
@@ -232,9 +232,25 @@ For long generations, durably enqueue the verified callback and run this work in
 
 A resumed result returns the full generation and any newly suspended run. Handle both, then create reviews for the new calls as needed. A discovery error is returned alongside the generated output so it can be retried without rerunning the action. Confirm `yes` permits an approval; `no`, expiry, or cancellation declines it. Select and input resume the question tool with the original value and `approved: false`, including when the text is literally `yes`.
 
-### Durable store and recovery contract
+### Store the reviews in your database
 
-`PusharyAgentReviewStore` has four operations:
+The package comes with a store for Postgres, libSQL (Turso) and SQLite. It needs one small table, and no transactions, so a connection pooler is fine.
+
+```ts
+import { Pool } from 'pg'
+import { createPusharyPostgresStore } from '@pushary/mastra'
+
+const reviewStore = createPusharyPostgresStore(new Pool({ connectionString: process.env.DATABASE_URL }))
+await reviewStore.setup()
+```
+
+Use `createPusharyLibsqlStore(client)` with `@libsql/client`, and `createPusharySqliteStore(database)` with `better-sqlite3` or `node:sqlite`. SQLite is for processes on one machine that share the file.
+
+Run `setup()` when you deploy or when the server starts, not inside a customer's request. It creates the table if it is missing. If you manage your own migrations, `pusharyReviewTableSql()` returns the same SQL. The table is called `pushary_reviews`; pass `{ tableName }` to change that.
+
+At most one worker resumes a run at a time, also when several workers read the same answer. The database enforces it.
+
+If you write your own store, implement `PusharyCompleteReviewStore`:
 
 | Operation | Required behavior |
 |---|---|
@@ -242,10 +258,89 @@ A resumed result returns the full generation and any newly suspended run. Handle
 | `get(decisionId)` | Read durable state. Validate serialized records with `pusharyAgentReviewSchema`. |
 | `claim(decisionId, runId)` | Atomically move pending to resuming. Only one worker may claim a decision; serialize all resumes for the same run. Return `busy` if that run has a resuming or uncertain record, otherwise `settled` for an already terminal decision. |
 | `finish(decisionId, state, reason?)` | Set completed, stale, or uncertain from the claimed state. Persist diagnostic reasons. |
+| `supersede(decisionId, reason)` | Move a pending review to stale in one step, without claiming the run. Do nothing in any other state. |
+| `listForCall(runId, toolCallId)` | Every review of one tool call, in any state. |
+| `listPending({ after?, limit })` | Pending reviews in the order of their decision ID, starting after `after`. |
 
-[The SQLite example](examples/review-store.mjs) implements these rules with a transaction. It is appropriate for processes sharing that database file. Use your existing transactional database for distributed hosts; an in-memory map cannot coordinate workers or survive a restart. All resumers for a customer run must use the same coordination boundary.
+A store written for 0.7 has the first four operations. It still works for one approver. Several approvers and the missed-answer check need all seven. [The SQLite example](examples/review-store.mjs) shows the first four written by hand.
 
-A stale review never resumes. Regenerate the business action and request review for its new version. A resume exception is uncertain: it may have executed before the response was lost. The helper records uncertainty and never automatically retries that decision. If persisting that outcome also fails, it returns `persistenceError` alongside any generated output and leaves the original claim for recovery. A process crash while resuming similarly leaves a visible claimed record. Your recovery job must alert on these states, inspect the Mastra snapshot and the business system's execution receipt, then mark the record completed if execution is confirmed. Otherwise stop/cancel the obsolete run and reconcile the business action before creating a replacement. Do not reset a claim just because a timeout elapsed. Preserve the original binding and recovery reason.
+### Ask several people
+
+```ts
+import { openPusharyAgentReviews } from '@pushary/mastra'
+
+const { reviews, notAsked } = await openPusharyAgentReviews(config, {
+  agent,
+  agentId: 'order-agent',
+  runId: run.runId,
+  toolCallId: call.toolCallId!,
+  externalIds: ['client-7', 'manager-2'],
+  actionVersion: order.draftVersion,
+  store: reviewStore,
+})
+```
+
+The first answer your server reads decides, yes or no, and the other questions close. A no always comes before a yes that has not run yet: when both are there, the action does not run, and the outcome names the person who said no. To make sure of that, a yes runs the action only after every other question is closed. If one cannot be closed, `resumePusharyAgentReview` throws and nothing is claimed, so you can apply the same answer later. If one person's question expires, the others can still answer. The run is declined for lack of an answer only when nobody is left who could give one. The call throws when nobody could be asked. You can name up to 10 people.
+
+`notAsked` names the people who could not be asked, with the error. Make the same call again for them. Nobody gets a second question: when Pushary has the question already and only saving it in your store failed, the call picks up that question. Until it is saved, that person's answer does not count.
+
+Run the check for missed answers below as well. When a yes could not be applied at once, for example because another question could not be closed, the next check applies it.
+
+Resume each review the same way as for one person. The outcome says who else had a question open in `closed`, and `answer.status` tells a real no (`answered`) from no answer at all (`expired` or `cancelled`).
+
+### Check for missed answers
+
+Pushary calls back only when a person answers, and a callback can be lost. Run this on a schedule, or use it alone, without a callback URL:
+
+```ts
+import { checkPusharyAgentReviews } from '@pushary/mastra'
+
+const { checked, next } = await checkPusharyAgentReviews(config, {
+  store: reviewStore,
+  agentFor: (review) => getAgent(review.agentId),
+  currentActionVersion: (review) => readCurrentDraftVersion(review),
+})
+for (const { review, outcome } of checked) await recordResumeOutcome(review, outcome)
+```
+
+It resumes the runs that have an answer and declines the ones whose question expired. One failure does not stop the rest; it comes back as `failed` with its error. It reads up to 100 reviews. When there may be more, pass `next` as `after` in the following run.
+
+### Take a request back
+
+```ts
+import { withdrawPusharyAgentReview } from '@pushary/mastra'
+
+await withdrawPusharyAgentReview(config, { ...review, agent, store: reviewStore })
+```
+
+This closes every open question about that tool call, then declines the call in Mastra. A yes that arrives while you withdraw does not run the action. `duplicate` means an answer already decided the call, `stale` that Mastra no longer waits for it, and `busy` that an answer is being applied right now. If the question cannot be closed, the function throws and nothing changes, so you can try again. For a question from `createPusharyDeferredAskTool`, the tool returns `cancelled` and never the answer.
+
+### Show a picture or a video
+
+```ts
+import { uploadPusharyMedia } from '@pushary/mastra'
+
+const image = await uploadPusharyMedia(config, file, 'The post as it will appear')
+await openPusharyAgentReview(config, { ...target, images: [image] })
+```
+
+A question can show up to two pictures and one video. Keep the returned reference with your draft. A second upload counts as a different picture, so it opens a new question.
+
+Reviews also accept `audience`, `remind` and `escalate`. They work the same as in [`@pushary/server`](https://github.com/Pushary/pushary-server).
+
+### Refuse a sandbox key in production
+
+A sandbox key answers every question by itself, with yes unless you choose otherwise. Call this once when your server starts, so a wrong key cannot approve anything:
+
+```ts
+import { requirePusharyLiveKey } from '@pushary/mastra'
+
+await requirePusharyLiveKey(config)
+```
+
+### Recover a run that stopped partway
+
+A stale review never resumes. Regenerate the business action and request review for its new version. A resume exception is uncertain: it may have executed before the response was lost. The helper records uncertainty and never automatically retries that decision. If persisting that outcome also fails, it returns `persistenceError` alongside any generated output and leaves the original claim for recovery. A process crash while resuming similarly leaves a visible claimed record. `reviewStore.listUnresolved()` returns these records with their reason; a recent one can still be in progress. Alert on them, inspect the Mastra snapshot and the business system's execution receipt, then mark the record completed if execution is confirmed. Otherwise stop/cancel the obsolete run and reconcile the business action before creating a replacement. While a run is uncertain, every other review of that run returns `busy`. Do not reset a claim just because a timeout elapsed. Preserve the original binding and recovery reason.
 
 An application version check before resumption cannot prevent a concurrent edit by itself. Validate that same business revision inside the protected tool, preferably with the database write's conditional update. Business side effects still need their own idempotency keys or reconciliation; this adapter does not promise exactly-once external execution.
 
@@ -283,7 +378,7 @@ If you run `foreach` over a nested workflow that contains this step, use `concur
 
 ## Runtime requirements
 
-This version requires `@pushary/server ^2.19.0`, Mastra `>=1.68.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Before Mastra 1.68.0 a model can write its own approval and run a gated action that nobody approved, without knowing the ID of the suspended call, so older versions are not supported. Configure Mastra with persistent storage for delayed answers.
+This version requires `@pushary/server ^2.28.0`, Mastra `>=1.68.0 <2.0.0`, and Node.js 22.13 or later, matching Mastra's runtime requirement. Before Mastra 1.68.0 a model can write its own approval and run a gated action that nobody approved, without knowing the ID of the suspended call, so older versions are not supported. Configure Mastra with persistent storage for delayed answers.
 
 A tool with `requireApproval` directly on the agent refused a model that named the suspended call on 1.68.0, and `pusharyApprovalStep` refuses it from 0.7.3. A tool inside a sub-agent needs [its own check](#protect-a-tool-inside-a-sub-agent).
 
