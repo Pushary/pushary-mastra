@@ -81,7 +81,7 @@ npm run test:restart
 
 No account, API key or model provider is needed. This example starts a real Mastra agent, exits, and resumes it in a fresh process after simulated approval, denial, choice and text answers. Refunds are simulated; it checks that a repeated answer does not execute the refund twice.
 
-[Follow the example on your phone](examples/README.md). The adapter is MIT-licensed. Real phone delivery uses the hosted Pushary service and requires developer Partner access; your customer needs the app, not a paid plan.
+[Follow the example on your phone](examples/README.md), or clone [a complete Mastra project](https://github.com/Pushary/template-client-approvals-pushary) that opens in Mastra Studio: an agent writes a post, and it is published only after your client approves it. The adapter is MIT-licensed. Real phone delivery uses the hosted Pushary service and requires developer Partner access; your customer needs the app, not a paid plan.
 
 ## Require approval before a tool executes
 
@@ -397,7 +397,7 @@ Unit tests cover tenant/context mismatch, early callbacks, concurrent claims, st
 
 ## Exercise the real phone path
 
-Run these commands from this package's source checkout after `npm install` and `npm run build`. Supply a **Partner** API key through your local secret environment as `PUSHARY_API_KEY` and the enrolled customer's exact ID as `PUSHARY_EXTERNAL_ID`. The key must belong to a workspace with Partner access; Partner onboarding normally issues an Agent-scoped runtime key. Set `PUSHARY_BASE_URL` only when using a different API environment, including its `/api/v1/server` path.
+Run these commands from this package's source checkout after `npm install` and `npm run build`. Supply a **Partner** API key through your local secret environment as `PUSHARY_API_KEY` and the enrolled customer's exact ID as `PUSHARY_EXTERNAL_ID`. The key must belong to a workspace with Partner access; Partner onboarding issues a full-access key. Set `PUSHARY_BASE_URL` only when using a different API environment, including its `/api/v1/server` path.
 
 If the test customer has not enrolled, run this once and open the printed private enrollment link on their phone:
 
