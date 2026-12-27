@@ -116,6 +116,10 @@ beforeEach(async () => {
 })
 afterEach(() => vi.unstubAllGlobals())
 
+const everyPendingSave = async (): Promise<void> => {
+  for (let turn = 0; turn < 50; turn++) await new Promise<void>(resolve => setImmediate(resolve))
+}
+
 describe('several approvers for one tool call', () => {
   it('runs the action once on the first yes, says who gave it and closes the other question', async () => {
     const run = await suspendedAgent()
@@ -722,7 +726,7 @@ describe('asking again', () => {
     })
     const opening = openPusharyAgentReviews(config, { ...run.target, actionVersion: version, externalIds: ['cem', 'dan'] })
     await vi.waitFor(() => expect(askedPerson('dan').status).toBe('pending'))
-    await new Promise(resolve => setTimeout(resolve, 20))
+    await everyPendingSave()
     answer('dan', 'no')
     answer('cem', 'yes')
     await run.check()
