@@ -257,7 +257,7 @@ If you write your own store, implement `PusharyCompleteReviewStore`:
 | `save(review)` | Insert the immutable binding idempotently; refuse conflicting identity and never reset existing state. |
 | `get(decisionId)` | Read durable state. Validate serialized records with `pusharyAgentReviewSchema`. |
 | `claim(decisionId, runId)` | Atomically move pending to resuming. Only one worker may claim a decision; serialize all resumes for the same run. Return `busy` if that run has a resuming or uncertain record, otherwise `settled` for an already terminal decision. |
-| `finish(decisionId, state, reason?)` | Set completed, stale, or uncertain from the claimed state. Persist diagnostic reasons. |
+| `finish(decisionId, state, reason?)` | Set completed, stale, or uncertain from the claimed state. Accept pending to release the claim if withdrawal could not close the initiating question before resuming the agent. Persist diagnostic reasons. |
 | `supersede(decisionId, reason)` | Move a pending review to stale in one step, without claiming the run. Do nothing in any other state. |
 | `listForCall(runId, toolCallId)` | Every review of one tool call, in any state. |
 | `listPending({ after?, limit })` | Pending reviews in the order of their decision ID, starting after `after`. |
@@ -282,7 +282,7 @@ const { reviews, notAsked } = await openPusharyAgentReviews(config, {
 
 The first answer your server reads decides, yes or no, and the other questions close. A no always comes before a yes that has not run yet: when both are there, the action does not run, and the outcome names the person who said no. To make sure of that, a yes runs the action only after every other question is closed. If one cannot be closed, `resumePusharyAgentReview` throws and nothing is claimed, so you can apply the same answer later. If one person's question expires, the others can still answer. The run is declined for lack of an answer only when nobody is left who could give one. The call throws when nobody could be asked. You can name up to 10 people.
 
-`notAsked` names the people who could not be asked, with the error. Make the same call again for them. Nobody gets a second question: when Pushary has the question already and only saving it in your store failed, the call picks up that question. Until it is saved, that person's answer does not count.
+`notAsked` names the people who could not be asked, with the error. Make the same call again for them. Nobody gets a second question: when Pushary has the question already and only saving it in your store failed, the call picks up that question. Each saved review includes the group’s decision IDs. Keep this field in custom stores. Until all created questions are saved, callbacks return `busy`. Retry opening the same group after a storage failure so that an earlier refusal still counts.
 
 Run the check for missed answers below as well. When a yes could not be applied at once, for example because another question could not be closed, the next check applies it.
 
@@ -313,7 +313,7 @@ import { withdrawPusharyAgentReview } from '@pushary/mastra'
 await withdrawPusharyAgentReview(config, { ...review, agent, store: reviewStore })
 ```
 
-This closes every open question about that tool call, then declines the call in Mastra. A yes that arrives while you withdraw does not run the action. `duplicate` means an answer already decided the call, `stale` that Mastra no longer waits for it, and `busy` that an answer is being applied right now. If the question cannot be closed, the function throws and nothing changes, so you can try again. For a question from `createPusharyDeferredAskTool`, the tool returns `cancelled` and never the answer.
+Withdrawal claims the run before closing questions and declining the call in Mastra. If a sibling question cannot be closed, `cleanup_pending` means the call was declined and `closed` identifies outstanding cleanup. Run `checkPusharyAgentReviews` to retry it. A yes that arrives while you withdraw does not run the action. `duplicate` means an answer already decided the call, `stale` that Mastra no longer waits for it, and `busy` that an answer is being applied right now. If the initiating question cannot be closed, the function throws and nothing changes, so you can try again. For a question from `createPusharyDeferredAskTool`, the tool returns `cancelled` and never the answer.
 
 ### Show a picture or a video
 

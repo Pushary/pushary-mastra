@@ -41,6 +41,7 @@ const contextSchema = z.string().max(2000, 'Pushary: review binding exceeds the 
 export const pusharyAgentReviewSchema = reviewBindingSchema.extend({
   decisionId: id,
   correlationId: id,
+  groupDecisionIds: z.array(id).optional(),
   state: z.enum(['pending', 'resuming', 'completed', 'stale', 'uncertain']),
 })
 
@@ -51,7 +52,7 @@ export interface PusharyAgentReviewStore {
   save(review: PusharyAgentReview): Promise<void>
   get(decisionId: string): Promise<PusharyAgentReview | null>
   claim(decisionId: string, runId: string): Promise<'claimed' | 'busy' | 'settled'>
-  finish(decisionId: string, state: 'completed' | 'stale' | 'uncertain', reason?: string): Promise<void>
+  finish(decisionId: string, state: 'pending' | 'completed' | 'stale' | 'uncertain', reason?: string): Promise<void>
   /** Every review saved for one tool call. Needed for several approvers. */
   listForCall?(runId: string, toolCallId: string): Promise<readonly PusharyAgentReview[]>
   /** Move a pending review to stale in one step. Do nothing when it is no longer pending. Needed for several approvers. */
@@ -157,7 +158,7 @@ export interface PusharyAgentReviewTarget extends PusharyReviewDelivery {
   readonly requireReachable?: boolean
 }
 
-export const openPusharyAgentReview = async (
+export const createAgentReview = async (
   config: PusharyMastraConfig,
   target: PusharyAgentReviewTarget,
 ): Promise<PusharyAgentReview> => {
@@ -205,12 +206,19 @@ export const openPusharyAgentReview = async (
     requireReachable: target.requireReachable,
   })
   if (isStopped(created)) throw new Error(`Pushary: no review was opened. ${AGENT_STOPPED}`)
-  const review = pusharyAgentReviewSchema.parse({
+  return pusharyAgentReviewSchema.parse({
     ...binding,
     decisionId: created.decisionId,
     correlationId: created.decisionId,
     state: 'pending',
   })
+}
+
+export const openPusharyAgentReview = async (
+  config: PusharyMastraConfig,
+  target: PusharyAgentReviewTarget,
+): Promise<PusharyAgentReview> => {
+  const review = await createAgentReview(config, target)
   await target.store.save(review)
   return review
 }
@@ -285,6 +293,13 @@ const readSavedReview = async (target: SavedReviewTarget): Promise<OpenedReview>
 
 const otherReviewsOfCall = async (store: PusharyAgentReviewStore, review: PusharyAgentReview): Promise<readonly PusharyAgentReview[]> =>
   (await store.listForCall?.(review.runId, review.toolCallId) ?? []).filter((other) => other.decisionId !== review.decisionId)
+
+const groupIsBusy = (review: PusharyAgentReview, others: readonly PusharyAgentReview[]): boolean => {
+  if (others.some(other => other.state === 'resuming' || other.state === 'uncertain')) return true
+  const group = [review, ...others.filter(isForSameVersionAs(review))]
+  const saved = new Set(group.map(member => member.decisionId))
+  return group.some(member => member.groupDecisionIds?.some(decisionId => !saved.has(decisionId)))
+}
 
 const isPending = (review: PusharyAgentReview): boolean => review.state === 'pending'
 const isCompleted = (review: PusharyAgentReview): boolean => review.state === 'completed'
@@ -430,6 +445,7 @@ export const resumePusharyAgentReview = async <TOutput>(
     const { closed, reason } = await closeSupersededReview(config, target.store, review)
     return closed ? { status: 'stale', reason: ANSWERED_BY_ANOTHER_APPROVER } : { status: 'busy', reason }
   }
+  if (groupIsBusy(review, others)) return { status: 'busy' }
   const openOthers = others.filter(isPending)
   const decision = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
   if (decision.status === 'pending') return { status: 'pending' }
@@ -470,8 +486,11 @@ export const resumePusharyAgentReview = async <TOutput>(
   return { ...settled, answer, closed: await recordAllAsSuperseded(target.store, closings, ANSWERED_BY_ANOTHER_APPROVER) }
 }
 
+type WithdrawnCall<TOutput> = Omit<Extract<SettledCall<TOutput>, { status: 'resumed' }>, 'status'>
+
 export type PusharyWithdrawOutcome<TOutput> =
-  | { status: 'withdrawn'; review: PusharyAgentReview; output: TOutput; pending: readonly SuspendedAgentRun[]; discoveryError?: string }
+  | (WithdrawnCall<TOutput> & { status: 'cleanup_pending'; closed: readonly ClosedPusharyReview[] })
+  | (WithdrawnCall<TOutput> & { status: 'withdrawn' })
   | { status: 'uncertain'; reason?: string; output?: TOutput; persistenceError?: string }
   | { status: 'busy' | 'duplicate' | 'unknown' | 'stale' }
 
@@ -487,12 +506,17 @@ export const withdrawPusharyAgentReview = async <TOutput>(
   const saved = await readSavedReview(target)
   if (!saved.open) return { status: saved.status }
   const { review } = saved
-  const openOthers = (await otherReviewsOfCall(target.store, review)).filter(isPending)
-  const own = (await closeQuestion(config, review)).result
-  if (!own.closed) throw new Error(`Pushary: the question could not be closed, so nothing was withdrawn. ${own.reason}`)
-  const closings = await Promise.all(openOthers.map((other) => closeQuestion(config, other)))
+  const others = await otherReviewsOfCall(target.store, review)
+  if (others.some(isCompleted)) return { status: 'duplicate' }
+  if (groupIsBusy(review, others)) return { status: 'busy' }
   const claimed = await target.store.claim(review.decisionId, review.runId)
   if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
+  const own = (await closeQuestion(config, review)).result
+  if (!own.closed) {
+    await target.store.finish(review.decisionId, 'pending', own.reason)
+    throw new Error(`Pushary: the question could not be closed, so nothing was withdrawn. ${own.reason}`)
+  }
+  const closings = await Promise.all(others.filter(isPending).map((other) => closeQuestion(config, other)))
   const settled = await settleClaimedCall(
     target,
     review,
@@ -502,6 +526,7 @@ export const withdrawPusharyAgentReview = async <TOutput>(
       : target.agent.declineToolCallGenerate({ ...call, reason: target.reason ?? WITHDRAWN }),
   )
   if (settled.status !== 'resumed') return settled
-  await recordAllAsSuperseded(target.store, closings, WITHDRAWN)
+  const closed = await recordAllAsSuperseded(target.store, closings, WITHDRAWN)
+  if (closed.some(result => !result.closed)) return { ...settled, status: 'cleanup_pending', closed }
   return { ...settled, status: 'withdrawn' }
 }

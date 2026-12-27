@@ -454,3 +454,61 @@ describe('what a question shows', () => {
     expect((await open('media_2')).decisionId).not.toBe(first.decisionId)
   })
 })
+
+describe('coordinating reviews across workers', () => {
+  it('waits for a delayed save before applying a yes, then honors the earlier no', async () => {
+    const run = await suspendedAgent()
+    const save = store.save
+    let earlyStatus: string | undefined
+    store.save = async review => {
+      if (review.externalId === 'ben') {
+        answer('ben', 'no')
+        answer('ana', 'yes')
+        const ana = await store.get(askedPerson('ana').decisionId)
+        if (!ana) throw new Error('Expected the first review to have been saved')
+        earlyStatus = (await run.resume(ana)).status
+      }
+      await save(review)
+    }
+    const { reviews, notAsked } = await run.askAll('ana', 'ben')
+    expect(notAsked).toEqual([])
+    expect(earlyStatus).toBe('busy')
+    expect(await run.resume(reviews[0])).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: false } })
+    expect(published).toEqual([])
+  })
+
+  it('blocks a yes while the first cancellation response is in flight', async () => {
+    const run = await suspendedAgent()
+    const { reviews } = await run.askAll('ana', 'ben')
+    let earlyStatus: string | undefined
+    let first = true
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const response = await pusharyServer(url, init)
+      if (first && init?.method === 'DELETE') {
+        first = false
+        answer('ben', 'yes')
+        earlyStatus = (await run.resume(reviews[1])).status
+      }
+      return response
+    })
+    expect(await run.withdraw(reviews[0])).toMatchObject({ status: 'withdrawn' })
+    expect(earlyStatus).toBe('busy')
+    expect(published).toEqual([])
+  })
+
+  it('reports an open sibling and retries cleanup without running the withdrawn call', async () => {
+    const run = await suspendedAgent()
+    const { reviews } = await run.askAll('ana', 'ben')
+    answerInstead = (method, decisionId) => method === 'DELETE' && decisionId === reviews[1].decisionId
+      ? Response.json({ decisionId, cancelled: false, status: 'pending' }) : undefined
+    expect(await run.withdraw(reviews[0])).toMatchObject({
+      status: 'cleanup_pending', closed: [{ externalId: 'ben', closed: false }],
+    })
+    expect(await statesOf(reviews)).toEqual(['completed', 'pending'])
+    answerInstead = () => undefined
+    await run.check()
+    expect(askedPerson('ben').status).toBe('cancelled')
+    expect(await statesOf(reviews)).toEqual(['completed', 'stale'])
+    expect(published).toEqual([])
+  })
+})
