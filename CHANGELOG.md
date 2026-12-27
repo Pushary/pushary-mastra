@@ -1,5 +1,17 @@
 # Changelog
 
+## 0.8.1
+
+Fixes for reviews with several approvers. Upgrade if you use `openPusharyAgentReviews`.
+
+- **A no is no longer lost when saving that person's review failed or was still running.** Before, another person's yes could run the action. Now each saved review lists everyone who was asked in `approvers`. Someone whose review is missing still counts: a yes runs the action only once their question is closed, and a no or a withdrawal closes it too.
+- **A no from a person added while a yes is being applied counts.** The package looks once more for new people before it runs the action.
+- README: how to add people by making the same call again. Make these calls one after another.
+- **Withdrawing claims the run before it closes the questions**, so a yes that arrives meanwhile never runs the action. When another question could not be closed, `withdrawPusharyAgentReview` returns the new status `cleanup_pending` with the open questions in `closed`. The next `checkPusharyAgentReviews` tries again for every question whose review is saved.
+- `requirePusharyLiveKey` refuses a key with a space or a line break inside it, without repeating the key. Before, the error could put the whole key in your logs.
+
+**If you wrote your own store**, change two methods. `save` must add new `approvers` to a pending review in one atomic step, never remove anyone, and not count the list as a different review. `finish` must accept `pending`, which releases a claim. The ready stores do this, and need no migration.
+
 ## 0.8.0
 
 Reviews that wait for an answer need less of your own code, and more than one person can approve. Code written for 0.7 keeps working.

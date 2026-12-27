@@ -254,11 +254,11 @@ If you write your own store, implement `PusharyCompleteReviewStore`:
 
 | Operation | Required behavior |
 |---|---|
-| `save(review)` | Insert the immutable binding idempotently; refuse conflicting identity and never reset existing state. |
+| `save(review)` | Insert the immutable binding idempotently; refuse conflicting identity and never reset existing state. `approvers` is not part of the identity. When a pending review is saved again, add the new people to the saved list in one atomic step, and never remove anyone, also when the new review has no list. |
 | `get(decisionId)` | Read durable state. Validate serialized records with `pusharyAgentReviewSchema`. |
 | `claim(decisionId, runId)` | Atomically move pending to resuming. Only one worker may claim a decision; serialize all resumes for the same run. Return `busy` if that run has a resuming or uncertain record, otherwise `settled` for an already terminal decision. |
-| `finish(decisionId, state, reason?)` | Set completed, stale, or uncertain from the claimed state. Accept pending to release the claim if withdrawal could not close the initiating question before resuming the agent. Persist diagnostic reasons. |
-| `supersede(decisionId, reason)` | Move a pending review to stale in one step, without claiming the run. Do nothing in any other state. |
+| `finish(decisionId, state, reason?)` | Set completed, stale, or uncertain from the claimed state. Accept pending to release the claim, which happens when a withdrawal could not close its question, or when someone else was asked while a yes was applied. Persist diagnostic reasons. |
+| `supersede(decisionId, reason)` | Move a pending review to stale in one step, without claiming the run. Do nothing in any other state, or when the review does not exist. |
 | `listForCall(runId, toolCallId)` | Every review of one tool call, in any state. |
 | `listPending({ after?, limit })` | Pending reviews in the order of their decision ID, starting after `after`. |
 
@@ -282,7 +282,7 @@ const { reviews, notAsked } = await openPusharyAgentReviews(config, {
 
 The first answer your server reads decides, yes or no, and the other questions close. A no always comes before a yes that has not run yet: when both are there, the action does not run, and the outcome names the person who said no. To make sure of that, a yes runs the action only after every other question is closed. If one cannot be closed, `resumePusharyAgentReview` throws and nothing is claimed, so you can apply the same answer later. If one person's question expires, the others can still answer. The run is declined for lack of an answer only when nobody is left who could give one. The call throws when nobody could be asked. You can name up to 10 people.
 
-`notAsked` names the people who could not be asked, with the error. Make the same call again for them. Nobody gets a second question: when Pushary has the question already and only saving it in your store failed, the call picks up that question. Each saved review includes the group’s decision IDs. Keep this field in custom stores. Until all created questions are saved, callbacks return `busy`. Retry opening the same group after a storage failure so that an earlier refusal still counts.
+`notAsked` names the people who could not be asked, with the error. Make the same call again for them. Nobody gets a second question: when Pushary has the question already and only saving it in your store failed, the call picks up that question. You can also add people when you repeat the call. Make these calls one after another, not at the same time from two places: until a call has returned, a no from someone it is asking may not be saved yet, so another person's yes can still run the action. If that call throws, repeat it before you apply another answer. Each saved review lists everyone who was asked in `approvers`, so keep this field in your own store. That way a question whose save failed still counts: a no or a withdrawal closes it, and a yes runs the action only once it is closed. While another review of the call is waiting, the next answer or check for missed answers saves it again, and the check after that applies its answer.
 
 Run the check for missed answers below as well. When a yes could not be applied at once, for example because another question could not be closed, the next check applies it.
 

@@ -36,6 +36,14 @@ const reviewNamed = (decisionId: string, changes: Partial<PusharyAgentReview> = 
   question: { question: "Refund O'Brien $1?", type: 'confirm' }, decisionId, correlationId: decisionId, state: 'pending', ...changes,
 })
 
+it('gives up saving when the database keeps returning an old row', async () => {
+  const { state, ...payload } = reviewNamed('decision_1')
+  const stale = createPusharyPostgresStore({
+    query: async (sql) => ({ rows: sql.startsWith('SELECT') ? [{ payload: JSON.stringify(payload), state }] : [] }),
+  })
+  await expect(stale.save(reviewNamed('decision_1', { approvers: [{ externalId: 'customer_2', decisionId: 'decision_2' }] }))).rejects.toThrow('kept changing')
+})
+
 let table = 0
 describe.each<[string, (tableName: string) => PusharySqlReviewStore]>([
   ['node:sqlite', (tableName) => createPusharySqliteStore(sqlite, { tableName })],
@@ -62,6 +70,27 @@ describe.each<[string, (tableName: string) => PusharySqlReviewStore]>([
     expect((await store.get('decision_1'))?.state).toBe('resuming')
     await expect(store.save(reviewNamed('decision_1', { externalId: 'someone_else' }))).rejects.toThrow('different review')
     expect((await store.get('decision_1'))?.externalId).toBe('customer_1')
+  })
+
+  it('updates who was asked on a waiting review, and changes nothing else', async () => {
+    const ana = { externalId: 'customer_1', decisionId: 'decision_1' }
+    const ben = { externalId: 'customer_2', decisionId: 'decision_2' }
+    await store.save(reviewNamed('decision_1'))
+    await store.save(reviewNamed('decision_1', { approvers: [ana] }))
+    await store.save(reviewNamed('decision_1', { approvers: [ben] }))
+    expect(await store.get('decision_1')).toEqual(reviewNamed('decision_1', { approvers: [ana, ben] }))
+    await store.save(reviewNamed('decision_1'))
+    expect((await store.get('decision_1'))?.approvers).toEqual([ana, ben])
+    await store.claim('decision_1', 'run_1')
+    await store.save(reviewNamed('decision_1', { approvers: [ana] }))
+    expect(await store.get('decision_1')).toEqual(reviewNamed('decision_1', { approvers: [ana, ben], state: 'resuming' }))
+  })
+
+  it('keeps everyone when several workers add people at once', async () => {
+    const people = Array.from({ length: 8 }, (_, index) => ({ externalId: `customer_${index}`, decisionId: `decision_${index}` }))
+    await Promise.all(people.map((person) => store.save(reviewNamed('decision_1', { approvers: [person] }))))
+    const saved = (await store.get('decision_1'))?.approvers ?? []
+    expect(saved.map(({ decisionId }) => decisionId).sort()).toEqual(people.map(({ decisionId }) => decisionId))
   })
 
   it('lets one of many workers claim a decision', async () => {

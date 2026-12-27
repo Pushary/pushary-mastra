@@ -38,14 +38,22 @@ const reviewBindingSchema = z.object({
 const reviewContextSchema = reviewBindingSchema.omit({ question: true }).extend({ questionHash: id })
 const contextSchema = z.string().max(2000, 'Pushary: review binding exceeds the decision context limit.')
 
+const approverSchema = z.object({ externalId: externalIdSchema, decisionId: id })
+
 export const pusharyAgentReviewSchema = reviewBindingSchema.extend({
   decisionId: id,
   correlationId: id,
-  groupDecisionIds: z.array(id).optional(),
+  approvers: z.array(approverSchema).optional(),
   state: z.enum(['pending', 'resuming', 'completed', 'stale', 'uncertain']),
 })
 
 export type PusharyAgentReview = z.infer<typeof pusharyAgentReviewSchema>
+export type PusharyApprover = z.infer<typeof approverSchema>
+
+export const mergeApprovers = (...lists: readonly (readonly PusharyApprover[])[]): PusharyApprover[] =>
+  [...new Map(lists.flat().map((approver) => [approver.decisionId, approver])).values()]
+    .sort((left, right) => left.decisionId < right.decisionId ? -1 : 1)
+
 export type PusharyAgentReviewBinding = z.infer<typeof reviewBindingSchema>
 
 export interface PusharyAgentReviewStore {
@@ -267,9 +275,11 @@ type SettledCall<TOutput> =
   | { status: 'resumed'; review: PusharyAgentReview; output: TOutput; pending: readonly SuspendedAgentRun[]; discoveryError?: string }
 
 const ANSWERED_BY_ANOTHER_APPROVER = 'Another approver answered first.'
+const ASKED_MEANWHILE = 'Another approver was asked while this answer was applied.'
 const STILL_OPEN = 'Pushary could not close the question.'
 const CLOSED_STATUSES: ReadonlySet<string> = new Set(['answered', 'expired', 'cancelled'])
 const NOT_FOUND = 404
+const MAX_RESTARTS = 20
 const CALL_CHANGED = 'The call or business action changed before resumption.'
 const WITHDRAWN = 'The request was withdrawn.'
 
@@ -294,11 +304,27 @@ const readSavedReview = async (target: SavedReviewTarget): Promise<OpenedReview>
 const otherReviewsOfCall = async (store: PusharyAgentReviewStore, review: PusharyAgentReview): Promise<readonly PusharyAgentReview[]> =>
   (await store.listForCall?.(review.runId, review.toolCallId) ?? []).filter((other) => other.decisionId !== review.decisionId)
 
-const groupIsBusy = (review: PusharyAgentReview, others: readonly PusharyAgentReview[]): boolean => {
-  if (others.some(other => other.state === 'resuming' || other.state === 'uncertain')) return true
-  const group = [review, ...others.filter(isForSameVersionAs(review))]
-  const saved = new Set(group.map(member => member.decisionId))
-  return group.some(member => member.groupDecisionIds?.some(decisionId => !saved.has(decisionId)))
+const isBeingApplied = (review: PusharyAgentReview): boolean => review.state === 'resuming' || review.state === 'uncertain'
+
+const unsavedReviewsOf = (saved: readonly PusharyAgentReview[]): readonly PusharyAgentReview[] => {
+  const savedIds = new Set(saved.map(({ decisionId }) => decisionId))
+  const unsaved = saved.flatMap((review) => (review.approvers ?? [])
+    .filter(({ decisionId }) => !savedIds.has(decisionId))
+    .map((approver): PusharyAgentReview => ({ ...review, ...approver, correlationId: approver.decisionId, state: 'pending' })))
+  return [...new Map(unsaved.map((review) => [review.decisionId, review])).values()]
+}
+
+/**
+ * Reviews of people who were asked but whose review is missing from the store. Each is saved again
+ * if possible. It counts either way, so a failed save cannot hide a no or leave a question open.
+ */
+const recoverUnsavedReviews = async (
+  store: PusharyAgentReviewStore,
+  saved: readonly PusharyAgentReview[],
+): Promise<readonly PusharyAgentReview[]> => {
+  const unsaved = unsavedReviewsOf(saved)
+  await Promise.allSettled(unsaved.map(async (review) => store.save(review)))
+  return unsaved
 }
 
 const isPending = (review: PusharyAgentReview): boolean => review.state === 'pending'
@@ -433,10 +459,48 @@ export const closeSupersededReview = async (
 export const callIsAlreadyDecided = async (store: PusharyAgentReviewStore, review: PusharyAgentReview): Promise<boolean> =>
   (await otherReviewsOfCall(store, review)).some(isCompleted)
 
-export const resumePusharyAgentReview = async <TOutput>(
+const someoneWasAdded = async (
+  store: PusharyAgentReviewStore,
+  review: PusharyAgentReview,
+  known: readonly PusharyAgentReview[],
+): Promise<boolean> => {
+  const knownIds = new Set([review, ...known].map(({ decisionId }) => decisionId))
+  const saved = await store.listForCall?.(review.runId, review.toolCallId) ?? []
+  return [...saved, ...unsavedReviewsOf(saved)]
+    .filter(isPending)
+    .filter(isForSameVersionAs(review))
+    .some(({ decisionId }) => !knownIds.has(decisionId))
+}
+
+const releaseClaim = async (store: PusharyAgentReviewStore, review: PusharyAgentReview, reason: string): Promise<void> => {
+  try {
+    await store.finish(review.decisionId, 'pending', reason)
+  } catch (error) {
+    throw new Error(`Pushary: nothing was approved, but the review is still claimed. ${reason} ${messageOf(error)}`)
+  }
+}
+
+const releaseIfSomeoneWasAdded = async (
+  store: PusharyAgentReviewStore,
+  review: PusharyAgentReview,
+  known: readonly PusharyAgentReview[],
+): Promise<boolean> => {
+  try {
+    if (!await someoneWasAdded(store, review, known)) return false
+  } catch (error) {
+    await releaseClaim(store, review, messageOf(error))
+    throw error
+  }
+  await releaseClaim(store, review, ASKED_MEANWHILE)
+  return true
+}
+
+const resumeWithin = async <TOutput>(
+  restarts: number,
   config: PusharyMastraConfig,
   target: PusharyAgentResumeTarget<TOutput>,
 ): Promise<PusharyAgentResumeOutcome<TOutput>> => {
+  if (restarts === 0) throw new Error('Pushary: the people asked kept changing, so nothing was approved yet.')
   const saved = await readSavedReview(target)
   if (!saved.open) return { status: saved.status }
   const { review } = saved
@@ -445,8 +509,8 @@ export const resumePusharyAgentReview = async <TOutput>(
     const { closed, reason } = await closeSupersededReview(config, target.store, review)
     return closed ? { status: 'stale', reason: ANSWERED_BY_ANOTHER_APPROVER } : { status: 'busy', reason }
   }
-  if (groupIsBusy(review, others)) return { status: 'busy' }
-  const openOthers = others.filter(isPending)
+  if (others.some(isBeingApplied)) return { status: 'busy' }
+  const openOthers = [...others.filter(isPending), ...await recoverUnsavedReviews(target.store, [review, ...others])]
   const decision = verifyDecision(await pusharyClient(config).decisions.get(review.decisionId), review)
   if (decision.status === 'pending') return { status: 'pending' }
   const answer = answerPusharyQuestion(review.question, decision.status, decision.value)
@@ -460,13 +524,17 @@ export const resumePusharyAgentReview = async <TOutput>(
     const clearance = await clearOtherApprovers(config, sameVersion)
     if (!clearance.cleared) {
       const { externalId, decisionId } = clearance.refusedBy
-      return resumePusharyAgentReview(config, { ...target, externalId, decisionId })
+      if (!await target.store.get(decisionId)) await target.store.save(clearance.refusedBy)
+      return resumeWithin(restarts - 1, config, { ...target, externalId, decisionId })
     }
     closings = clearance.closings
   }
   const alreadyClosed = new Set(closings.map((closing) => closing.review))
   const claimed = await target.store.claim(review.decisionId, review.runId)
   if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
+  if (answer.approved && await releaseIfSomeoneWasAdded(target.store, review, [...others, ...openOthers])) {
+    return resumeWithin(restarts - 1, config, target)
+  }
 
   const settled = await settleClaimedCall(
     target,
@@ -485,6 +553,11 @@ export const resumePusharyAgentReview = async <TOutput>(
   if (openOthers.length === 0) return { ...settled, answer }
   return { ...settled, answer, closed: await recordAllAsSuperseded(target.store, closings, ANSWERED_BY_ANOTHER_APPROVER) }
 }
+
+export const resumePusharyAgentReview = <TOutput>(
+  config: PusharyMastraConfig,
+  target: PusharyAgentResumeTarget<TOutput>,
+): Promise<PusharyAgentResumeOutcome<TOutput>> => resumeWithin(MAX_RESTARTS, config, target)
 
 type WithdrawnCall<TOutput> = Omit<Extract<SettledCall<TOutput>, { status: 'resumed' }>, 'status'>
 
@@ -508,7 +581,8 @@ export const withdrawPusharyAgentReview = async <TOutput>(
   const { review } = saved
   const others = await otherReviewsOfCall(target.store, review)
   if (others.some(isCompleted)) return { status: 'duplicate' }
-  if (groupIsBusy(review, others)) return { status: 'busy' }
+  if (others.some(isBeingApplied)) return { status: 'busy' }
+  const openOthers = [...others.filter(isPending), ...await recoverUnsavedReviews(target.store, [review, ...others])]
   const claimed = await target.store.claim(review.decisionId, review.runId)
   if (claimed !== 'claimed') return { status: claimed === 'busy' ? 'busy' : 'duplicate' }
   const own = (await closeQuestion(config, review)).result
@@ -516,7 +590,7 @@ export const withdrawPusharyAgentReview = async <TOutput>(
     await target.store.finish(review.decisionId, 'pending', own.reason)
     throw new Error(`Pushary: the question could not be closed, so nothing was withdrawn. ${own.reason}`)
   }
-  const closings = await Promise.all(others.filter(isPending).map((other) => closeQuestion(config, other)))
+  const closings = await Promise.all(openOthers.map((other) => closeQuestion(config, other)))
   const settled = await settleClaimedCall(
     target,
     review,

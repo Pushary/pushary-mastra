@@ -1,5 +1,5 @@
 import { z } from 'zod'
-import { pusharyAgentReviewSchema, type PusharyAgentReview, type PusharyCompleteReviewStore } from './deferred'
+import { mergeApprovers, pusharyAgentReviewSchema, type PusharyAgentReview, type PusharyCompleteReviewStore } from './deferred'
 import { fingerprintPusharyAction } from './questions'
 
 type SqlValue = string | number
@@ -52,6 +52,7 @@ const storedReviewSchema = z.object({ payload: z.string(), state: pusharyAgentRe
 const storedStateSchema = storedReviewSchema.pick({ state: true })
 const storedOutcomeSchema = z.object({ reason: z.string().nullable(), updated_at: z.string() })
 
+const MAX_SAVE_ATTEMPTS = 20
 const POSTGRES_UNIQUE_VIOLATION = '23505'
 const ACTIVE_STATES = "('resuming', 'uncertain')"
 
@@ -80,8 +81,11 @@ const reviewOf = (row: unknown): PusharyAgentReview => {
   return pusharyAgentReviewSchema.parse({ ...JSON.parse(payload), state })
 }
 
+const identityOf = (review: PusharyAgentReview): string =>
+  fingerprintPusharyAction({ ...review, state: 'pending', approvers: [] })
+
 const sameReview = (left: PusharyAgentReview, right: PusharyAgentReview): boolean =>
-  fingerprintPusharyAction({ ...left, state: 'pending' }) === fingerprintPusharyAction({ ...right, state: 'pending' })
+  identityOf(left) === identityOf(right)
 
 const databaseErrorSchema = z.object({ code: z.string().optional(), message: z.string() })
 
@@ -99,6 +103,29 @@ const createSqlReviewStore = (run: RunSql, options: PusharyReviewStoreOptions): 
     const [row] = await run(`SELECT payload, state FROM ${table} WHERE decision_id = ?`, [decisionId])
     return row === undefined ? null : reviewOf(row)
   }
+
+  const saveWithin = async (attempts: number, review: PusharyAgentReview): Promise<void> => {
+    if (attempts === 0) throw new Error('Pushary: the review kept changing while it was saved. Save it again.')
+    const parsed = pusharyAgentReviewSchema.parse(review)
+    await run(
+      `INSERT INTO ${table} (decision_id, run_id, tool_call_id, payload, state, updated_at)
+        VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (decision_id) DO NOTHING RETURNING decision_id`,
+      [parsed.decisionId, parsed.runId, parsed.toolCallId, JSON.stringify(parsed), parsed.state, now()],
+    )
+    const [row] = await run(`SELECT payload, state FROM ${table} WHERE decision_id = ?`, [parsed.decisionId])
+    const saved = row === undefined ? null : reviewOf(row)
+    if (!saved || !sameReview(saved, parsed)) throw new Error('Pushary: a different review is already saved for this decision.')
+    const savedApprovers = saved.approvers ?? []
+    const approvers = mergeApprovers(savedApprovers, parsed.approvers ?? [])
+    if (saved.state !== 'pending' || approvers.length === savedApprovers.length) return
+    const added = await run(
+      `UPDATE ${table} SET payload = ?, updated_at = ? WHERE decision_id = ? AND state = 'pending' AND payload = ? RETURNING decision_id`,
+      [JSON.stringify({ ...saved, approvers }), now(), parsed.decisionId, storedReviewSchema.parse(row).payload],
+    )
+    if (added.length === 0) return saveWithin(attempts - 1, review)
+  }
+
+  const save = (review: PusharyAgentReview): Promise<void> => saveWithin(MAX_SAVE_ATTEMPTS, review)
 
   const claimPending = async (decisionId: string, runId: string): Promise<boolean> => {
     try {
@@ -119,16 +146,7 @@ const createSqlReviewStore = (run: RunSql, options: PusharyReviewStoreOptions): 
     async setup() {
       for (const statement of pusharyReviewTableSql(options)) await run(statement, [])
     },
-    async save(review) {
-      const parsed = pusharyAgentReviewSchema.parse(review)
-      await run(
-        `INSERT INTO ${table} (decision_id, run_id, tool_call_id, payload, state, updated_at)
-          VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT (decision_id) DO NOTHING RETURNING decision_id`,
-        [parsed.decisionId, parsed.runId, parsed.toolCallId, JSON.stringify(parsed), parsed.state, now()],
-      )
-      const saved = await get(parsed.decisionId)
-      if (!saved || !sameReview(saved, parsed)) throw new Error('Pushary: a different review is already saved for this decision.')
-    },
+    save,
     get,
     async claim(decisionId, runId) {
       if (await claimPending(decisionId, runId)) return 'claimed'

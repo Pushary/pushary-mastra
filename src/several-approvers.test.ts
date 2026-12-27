@@ -456,24 +456,26 @@ describe('what a question shows', () => {
 })
 
 describe('coordinating reviews across workers', () => {
-  it('waits for a delayed save before applying a yes, then honors the earlier no', async () => {
+  it('honors an earlier no whose save is still running when a yes arrives', async () => {
     const run = await suspendedAgent()
     const save = store.save
-    let earlyStatus: string | undefined
+    let early: Awaited<ReturnType<typeof run.resume>> | undefined
+    let delayed = false
     store.save = async review => {
-      if (review.externalId === 'ben') {
+      if (review.externalId === 'ben' && !delayed) {
+        delayed = true
         answer('ben', 'no')
         answer('ana', 'yes')
         const ana = await store.get(askedPerson('ana').decisionId)
         if (!ana) throw new Error('Expected the first review to have been saved')
-        earlyStatus = (await run.resume(ana)).status
+        early = await run.resume(ana)
       }
       await save(review)
     }
     const { reviews, notAsked } = await run.askAll('ana', 'ben')
     expect(notAsked).toEqual([])
-    expect(earlyStatus).toBe('busy')
-    expect(await run.resume(reviews[0])).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: false } })
+    expect(early).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: false } })
+    expect(await statesOf(reviews)).toEqual(['stale', 'completed'])
     expect(published).toEqual([])
   })
 
@@ -510,5 +512,338 @@ describe('coordinating reviews across workers', () => {
     expect(askedPerson('ben').status).toBe('cancelled')
     expect(await statesOf(reviews)).toEqual(['completed', 'stale'])
     expect(published).toEqual([])
+  })
+})
+
+describe('a review that could not be saved', () => {
+  const failSavesFor = (externalId: string) => {
+    const save = store.save
+    store.save = async review => {
+      if (review.externalId === externalId) throw new Error('database unavailable')
+      await save(review)
+    }
+    return () => { store.save = save }
+  }
+  const openWithBenUnsaved = async () => {
+    const run = await suspendedAgent()
+    const allowSaves = failSavesFor('ben')
+    const { reviews, notAsked } = await run.askAll('ana', 'ben')
+    expect(reviews.map(({ externalId }) => externalId)).toEqual(['ana'])
+    expect(notAsked).toMatchObject([{ externalId: 'ben' }])
+    return { run, ana: reviews[0], allowSaves }
+  }
+
+  it('does not block a no, and closes the unsaved question', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    answer('ana', 'no')
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', answer: { approved: false }, closed: [{ externalId: 'ben', closed: true }] })
+    expect(askedPerson('ben').status).toBe('cancelled')
+    expect(published).toEqual([])
+  })
+
+  it('does not block a no when the store throws before it returns a promise', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    store.save = () => { throw new Error('database is locked') }
+    answer('ana', 'no')
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', answer: { approved: false } })
+  })
+
+  it('does not block a withdrawal, and closes the unsaved question', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    expect(await run.withdraw(ana)).toMatchObject({ status: 'withdrawn' })
+    expect(askedPerson('ben').status).toBe('cancelled')
+    expect(published).toEqual([])
+  })
+
+  it('reports an unsaved question that a withdrawal could not close', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    answerInstead = (method, decisionId) => method === 'DELETE' && decisionId === askedPerson('ben').decisionId
+      ? Response.json({ decisionId, cancelled: false, status: 'pending' }) : undefined
+    expect(await run.withdraw(ana)).toMatchObject({ status: 'cleanup_pending', closed: [{ externalId: 'ben', closed: false }] })
+  })
+
+  it('runs a yes only after the unsaved question is closed', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    answer('ana', 'yes')
+    answerInstead = (method, decisionId) => method === 'DELETE' ? Response.json({ decisionId, cancelled: false, status: 'pending' }) : undefined
+    await expect(run.resume(ana)).rejects.toThrow('nothing was approved yet')
+    expect(published).toEqual([])
+    answerInstead = () => undefined
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', answer: { approved: true } })
+    expect(askedPerson('ben').status).toBe('cancelled')
+    expect(published).toEqual([DRAFT.caption])
+  })
+
+  it('never runs a yes over an unsaved no, and applies the no once it can be saved', async () => {
+    const { run, ana, allowSaves } = await openWithBenUnsaved()
+    answer('ben', 'no')
+    answer('ana', 'yes')
+    await expect(run.resume(ana)).rejects.toThrow('database unavailable')
+    expect(published).toEqual([])
+    allowSaves()
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: false } })
+    expect(published).toEqual([])
+  })
+
+  it('is saved by the next check, so that person can still answer', async () => {
+    const { run, allowSaves } = await openWithBenUnsaved()
+    allowSaves()
+    await run.check()
+    const ben = await store.get(askedPerson('ben').decisionId)
+    if (!ben) throw new Error('Expected the check to have saved the review')
+    expire('ana')
+    answer('ben', 'yes')
+    expect(await run.resume(ben)).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: true } })
+    expect(published).toEqual([DRAFT.caption])
+  })
+
+  it('declines when the only saved question expires and the unsaved one expired too', async () => {
+    const { run, ana } = await openWithBenUnsaved()
+    expire('ana')
+    expect(await run.resume(ana)).toMatchObject({ status: 'pending' })
+    expire('ben')
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', answer: { status: 'expired', approved: false } })
+    expect(published).toEqual([])
+  })
+})
+
+describe('asking again', () => {
+  const deferred = () => {
+    let open = () => {}
+    const opened = new Promise<void>(resolve => { open = resolve })
+    return { opened, open }
+  }
+  const refusesAfter = async (run: Awaited<ReturnType<typeof suspendedAgent>>, refusing: string) => {
+    answer(refusing, 'no')
+    answer('ana', 'yes')
+    const ana = await store.get(askedPerson('ana').decisionId)
+    if (!ana) throw new Error('Expected a saved review for ana')
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', review: { externalId: refusing }, answer: { approved: false } })
+    expect(published).toEqual([])
+  }
+
+  it.each(['fails', 'is still running'])('counts a no when two groups open at once and saving that person %s', async outcome => {
+    const run = await suspendedAgent()
+    const save = store.save
+    const list = store.listForCall
+    const bothRead = deferred()
+    const benSaves = deferred()
+    let reads = 0
+    store.listForCall = async (runId, toolCallId) => {
+      const rows = await list(runId, toolCallId)
+      reads += 1
+      if (reads === 2) bothRead.open()
+      await bothRead.opened
+      return rows
+    }
+    store.save = async review => {
+      if (review.externalId === 'ben') {
+        if (outcome === 'fails') throw new Error('database unavailable')
+        await benSaves.opened
+      }
+      await save(review)
+    }
+    const first = run.askAll('ana', 'ben')
+    await run.askAll('ana', 'cem')
+    if (outcome === 'fails') await first
+    await vi.waitFor(async () => expect((await store.get(askedPerson('ana').decisionId))?.approvers).toHaveLength(3))
+    store.save = save
+    await refusesAfter(run, 'ben')
+    benSaves.open()
+    await first
+    expect(published).toEqual([])
+  })
+
+  it('does not lose a new person when an older list is saved late', async () => {
+    const run = await suspendedAgent()
+    const { reviews: [older] } = await run.askAll('ana', 'ben')
+    const save = store.save
+    store.save = async review => {
+      if (review.externalId === 'cem') throw new Error('database unavailable')
+      await save(review)
+    }
+    await run.askAll('ana', 'cem')
+    store.save = save
+    await store.save(older)
+    await refusesAfter(run, 'cem')
+  })
+
+  it.each(['is saved', 'could not be saved'])('counts a no from a person added while a yes is being applied, when that review %s', async outcome => {
+    const run = await suspendedAgent()
+    const { reviews: [ana] } = await run.askAll('ana', 'ben')
+    answer('ana', 'yes')
+    const save = store.save
+    let added = false
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'DELETE' && !added) {
+        added = true
+        store.save = async review => {
+          if (review.externalId === 'cem' && outcome === 'could not be saved') throw new Error('database unavailable')
+          await save(review)
+        }
+        await run.askAll('ana', 'cem')
+        store.save = save
+        answer('cem', 'no')
+      }
+      return pusharyServer(url, init)
+    })
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', review: { externalId: 'cem' }, answer: { approved: false } })
+    expect(published).toEqual([])
+  })
+
+  it('counts a no from a person asked with other wording while another one is still being asked', async () => {
+    const run = await suspendedAgent()
+    const { reviews: [ana] } = await run.askAll('ana')
+    const danAsked = deferred()
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(init.body).includes('"dan"')) await danAsked.opened
+      return pusharyServer(url, init)
+    })
+    const opening = openPusharyAgentReviews(config, { ...run.target, externalIds: ['cem', 'dan'], question: 'Publish the winter post?' })
+    await vi.waitFor(async () => expect(await store.get(askedPerson('cem').decisionId)).not.toBeNull())
+    answer('cem', 'no')
+    answer('ana', 'yes')
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', review: { externalId: 'cem' }, answer: { approved: false } })
+    danAsked.open()
+    await opening
+    expect(askedPerson('dan').status).toBe('cancelled')
+    expect(published).toEqual([])
+  })
+
+  it('runs no yes about a new version until everyone was asked, even while an older version waits', async () => {
+    const run = await suspendedAgent()
+    await run.askAll('ana')
+    version = 'draft_2'
+    const replyToDan = deferred()
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      const response = await pusharyServer(url, init)
+      if (init?.method === 'POST' && String(init.body).includes('"dan"')) await replyToDan.opened
+      return response
+    })
+    const opening = openPusharyAgentReviews(config, { ...run.target, actionVersion: version, externalIds: ['cem', 'dan'] })
+    await vi.waitFor(() => expect(askedPerson('dan').status).toBe('pending'))
+    await new Promise(resolve => setTimeout(resolve, 20))
+    answer('dan', 'no')
+    answer('cem', 'yes')
+    await run.check()
+    expect(published).toEqual([])
+    replyToDan.open()
+    const { reviews } = await opening
+    expect(await run.resume(reviews[0])).toMatchObject({ status: 'resumed', review: { externalId: 'dan' }, answer: { approved: false } })
+    expect(published).toEqual([])
+  })
+
+  it('lists everyone asked with other wording on each of their reviews', async () => {
+    const run = await suspendedAgent()
+    await run.askAll('ana')
+    const { reviews } = await openPusharyAgentReviews(config, { ...run.target, externalIds: ['cem', 'dan'], question: 'Publish the winter post?' })
+    for (const review of reviews) expect((await store.get(review.decisionId))?.approvers).toEqual(review.approvers)
+    expect(reviews[0].approvers).toHaveLength(2)
+  })
+
+  it('names both errors when the last look fails and the claim cannot be released', async () => {
+    const run = await suspendedAgent()
+    const { reviews: [ana] } = await run.askAll('ana', 'ben')
+    answer('ana', 'yes')
+    const claim = store.claim
+    store.claim = async (decisionId, runId) => {
+      const claimed = await claim(decisionId, runId)
+      store.listForCall = async () => { throw new Error('read failed') }
+      store.finish = async () => { throw new Error('write failed') }
+      return claimed
+    }
+    await expect(run.resume(ana)).rejects.toThrow(/read failed.*write failed/)
+    expect(published).toEqual([])
+  })
+
+  it('stops with an error when a store keeps naming someone it does not return', async () => {
+    const run = await suspendedAgent()
+    const { reviews: [ana] } = await run.askAll('ana')
+    answer('ana', 'yes')
+    const list = store.listForCall
+    let claims = 0
+    const claim = store.claim
+    store.claim = async (decisionId, runId) => { claims += 1; return claim(decisionId, runId) }
+    store.listForCall = async (runId, toolCallId) => (await list(runId, toolCallId))
+      .map(review => ({ ...review, approvers: [{ externalId: 'cem', decisionId: `decision_missing_${claims}` }] }))
+    store.save = async () => {}
+    await expect(run.resume(ana)).rejects.toThrow('kept changing')
+    expect(published).toEqual([])
+    expect(await statesOf([ana])).toEqual(['pending'])
+  }, 5_000)
+
+  it('applies the yes later when the last look at who was asked fails', async () => {
+    const run = await suspendedAgent()
+    const { reviews: [ana] } = await run.askAll('ana', 'ben')
+    answer('ana', 'yes')
+    const list = store.listForCall
+    const claim = store.claim
+    store.claim = async (decisionId, runId) => {
+      const claimed = await claim(decisionId, runId)
+      store.listForCall = async () => { throw new Error('database unavailable') }
+      return claimed
+    }
+    await expect(run.resume(ana)).rejects.toThrow('database unavailable')
+    expect(published).toEqual([])
+    expect(await statesOf([ana])).toEqual(['pending'])
+    store.claim = claim
+    store.listForCall = list
+    expect(await run.resume(ana)).toMatchObject({ status: 'resumed', answer: { approved: true } })
+    expect(published).toEqual([DRAFT.caption])
+  })
+
+  it('counts a no from a new person while another new person is still being asked', async () => {
+    const run = await suspendedAgent()
+    await run.askAll('ana')
+    const danAsked = deferred()
+    vi.stubGlobal('fetch', async (url: string, init?: RequestInit) => {
+      if (init?.method === 'POST' && String(init.body).includes('"dan"')) await danAsked.opened
+      return pusharyServer(url, init)
+    })
+    const opening = run.askAll('ana', 'cem', 'dan')
+    await vi.waitFor(async () => expect((await store.get(askedPerson('ana').decisionId))?.approvers).toHaveLength(2))
+    await refusesAfter(run, 'cem')
+    danAsked.open()
+    await opening
+    expect(askedPerson('dan').status).toBe('cancelled')
+  })
+
+  it('asks a person who had no phone the first time, and keeps the people already asked', async () => {
+    const run = await suspendedAgent()
+    answerInstead = method => method === 'POST' && decisions.size === 1 ? Response.json({ error: 'no phone' }, { status: 400 }) : undefined
+    expect((await run.askAll('ana', 'ben')).notAsked).toHaveLength(1)
+    answerInstead = () => undefined
+    const { reviews, notAsked } = await run.askAll('ana', 'ben')
+    expect(notAsked).toEqual([])
+    expect(reviews).toHaveLength(2)
+    expect(decisions.size).toBe(2)
+    for (const review of reviews) expect(await store.get(review.decisionId)).toEqual(review)
+  })
+
+  it('accepts another person, and still counts the no of someone asked only the first time', async () => {
+    const run = await suspendedAgent()
+    const save = store.save
+    store.save = async review => {
+      if (review.externalId === 'ben') throw new Error('database unavailable')
+      await save(review)
+    }
+    await run.askAll('ana', 'ben')
+    store.save = save
+    const { reviews, notAsked } = await run.askAll('ana', 'cem')
+    expect(notAsked).toEqual([])
+    answer('ben', 'no')
+    answer('ana', 'yes')
+    expect(await run.resume(reviews[0])).toMatchObject({ status: 'resumed', review: { externalId: 'ben' }, answer: { approved: false } })
+    expect(published).toEqual([])
+  })
+
+  it('accepts a call opened by 0.8.0, which saved no list of approvers', async () => {
+    const run = await suspendedAgent()
+    await openPusharyAgentReview(config, { ...run.target, externalId: 'ana' })
+    await openPusharyAgentReview(config, { ...run.target, externalId: 'ben' })
+    const { reviews, notAsked } = await run.askAll('ana', 'ben')
+    expect(notAsked).toEqual([])
+    expect(reviews).toHaveLength(2)
+    expect(decisions.size).toBe(2)
   })
 })
