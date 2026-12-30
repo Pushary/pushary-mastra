@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.8.2
+
+TypeScript projects that compile to CommonJS now get this package's CommonJS types. Before, `tsc` with `moduleResolution` `node16` or `nodenext` stopped with error TS1479. Use it with `@pushary/server` 2.30.2 or later, and keep `skipLibCheck` on, because the types of `@mastra/core` have the same problem. No code changes.
+
 ## 0.8.1
 
 Fixes for reviews with several approvers. Upgrade if you use `openPusharyAgentReviews`.
